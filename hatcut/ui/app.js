@@ -160,6 +160,7 @@ const state = {
   renderJob: null,
   pollTimer: null,
   drawMaskMode: false,
+  selectedMaskPoint: 0,
 };
 
 const trackKindOf = (kind) => ({ video: 'V', audio: 'A', text: 'T' }[kind] || '?');
@@ -194,6 +195,11 @@ const stage = {
 
 function sourceTime(clip, timelineTime) {
   return clip.in_point + (timelineTime - clip.start) * (clip.speed || 1);
+}
+
+function clipTimelineOffset(clip, timelineTime = state.playhead) {
+  if (!clip) return 0;
+  return Math.max(0, timelineTime - clip.start);
 }
 
 function activeVideoClips(t) {
@@ -272,7 +278,9 @@ function fitStage() {
   const scale = Math.min(availableW / width, availableH / height);
   node.style.width = `${Math.round(width * scale)}px`;
   node.style.height = `${Math.round(height * scale)}px`;
-  updateMaskOverlay();
+  const selClip = state.selected ? (clipById(state.selected) || {}).clip : null;
+  const selTime = selClip ? clipTimelineOffset(selClip, state.playhead) : 0;
+  updateMaskOverlay(selTime);
 }
 
 function proxyUrl(path) {
@@ -379,6 +387,22 @@ function applyTransform(node, clip, projectW, stageW, clipTime = 0) {
   }
 }
 
+const MASK_EFFECT_TYPES = new Set([
+  'rectangle_mask', 'ellipse_mask', 'freeform_mask',
+  'polygon_mask', 'linear_mask', 'split_mask', 'mirror_mask',
+]);
+
+function findClipMask(clip) {
+  if (!clip || !Array.isArray(clip.effects)) return null;
+  return clip.effects.find((e) => e && MASK_EFFECT_TYPES.has(e.type)) || null;
+}
+
+function maskPtXY(pt) {
+  if (!pt) return { x: 0.5, y: 0.5 };
+  if (Array.isArray(pt)) return { x: Number(pt[0] ?? 0.5), y: Number(pt[1] ?? 0.5) };
+  return { x: Number(pt.x ?? 0.5), y: Number(pt.y ?? 0.5) };
+}
+
 function getEffectiveMaskParams(mask, clipTime = 0) {
   if (!mask || !mask.params) return {};
   const kfs = (mask.keyframes || []).slice().sort((a, b) => (a.time || 0) - (b.time || 0));
@@ -410,13 +434,11 @@ function getEffectiveMaskParams(mask, clipTime = 0) {
       const len = Math.min(pts0.length, pts1.length);
       const lerpedPts = [];
       for (let j = 0; j < len; j++) {
-        const x0 = pts0[j].x !== undefined ? pts0[j].x : pts0[j][0];
-        const y0 = pts0[j].y !== undefined ? pts0[j].y : pts0[j][1];
-        const x1 = pts1[j].x !== undefined ? pts1[j].x : pts1[j][0];
-        const y1 = pts1[j].y !== undefined ? pts1[j].y : pts1[j][1];
+        const a = maskPtXY(pts0[j]);
+        const b = maskPtXY(pts1[j]);
         lerpedPts.push({
-          x: x0 + (x1 - x0) * alpha,
-          y: y0 + (y1 - y0) * alpha,
+          x: a.x + (b.x - a.x) * alpha,
+          y: a.y + (b.y - a.y) * alpha,
         });
       }
       out.points = lerpedPts;
@@ -431,66 +453,202 @@ function getEffectiveMaskParams(mask, clipTime = 0) {
   return out;
 }
 
-function applyMask(node, clip, clipTime = 0) {
-  const mask = (clip.effects || []).find((e) =>
-    e && (e.type === 'rectangle_mask' || e.type === 'ellipse_mask' || e.type === 'freeform_mask' ||
-          e.type === 'polygon_mask' || e.type === 'linear_mask' || e.type === 'split_mask')
-  );
-  if (!mask || !mask.params) {
-    node.style.clipPath = '';
-    return;
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function ensureMaskDefs() {
+  let svg = $('stage-mask-defs');
+  if (!svg) {
+    svg = document.createElementNS(SVG_NS, 'svg');
+    svg.id = 'stage-mask-defs';
+    svg.className.baseVal = 'stage-mask-defs';
+    const defs = document.createElementNS(SVG_NS, 'defs');
+    svg.appendChild(defs);
+    $('stage').appendChild(svg);
   }
-  const p = getEffectiveMaskParams(mask, clipTime);
-  if (mask.type === 'rectangle_mask') {
-    const x = Math.max(0, p.x ?? 0.2) * 100;
-    const y = Math.max(0, p.y ?? 0.2) * 100;
-    const w = Math.max(0.01, p.w ?? 0.6) * 100;
-    const h = Math.max(0.01, p.h ?? 0.6) * 100;
-    const top = y;
-    const left = x;
-    const bottom = Math.max(0, 100 - (y + h));
-    const right = Math.max(0, 100 - (x + w));
-    const round = Math.min(50, (p.round ?? 0) * 50);
-    node.style.clipPath = `inset(${top.toFixed(2)}% ${right.toFixed(2)}% ${bottom.toFixed(2)}% ${left.toFixed(2)}% round ${round.toFixed(2)}%)`;
-  } else if (mask.type === 'ellipse_mask') {
-    const cx = (p.cx ?? 0.5) * 100;
-    const cy = (p.cy ?? 0.5) * 100;
-    const rx = (p.rx ?? 0.3) * 100;
-    const ry = (p.ry ?? 0.3) * 100;
-    node.style.clipPath = `ellipse(${rx.toFixed(2)}% ${ry.toFixed(2)}% at ${cx.toFixed(2)}% ${cy.toFixed(2)}%)`;
-  } else if (mask.type === 'freeform_mask' || mask.type === 'polygon_mask') {
+  let defs = svg.querySelector('defs');
+  if (!defs) {
+    defs = document.createElementNS(SVG_NS, 'defs');
+    svg.appendChild(defs);
+  }
+  return defs;
+}
+
+function buildMaskSvgGeometry(maskType, p, stageW, stageH, fillColor) {
+  if (maskType === 'rectangle_mask') {
+    const x = Math.max(0, p.x ?? 0.2) * stageW;
+    const y = Math.max(0, p.y ?? 0.2) * stageH;
+    const w = Math.max(0.01, p.w ?? 0.6) * stageW;
+    const h = Math.max(0.01, p.h ?? 0.6) * stageH;
+    const roundPx = Math.max(0, Math.min(1, p.round ?? 0)) * Math.min(w, h) * 0.5;
+    const rect = document.createElementNS(SVG_NS, 'rect');
+    rect.setAttribute('x', x);
+    rect.setAttribute('y', y);
+    rect.setAttribute('width', w);
+    rect.setAttribute('height', h);
+    rect.setAttribute('rx', roundPx);
+    rect.setAttribute('ry', roundPx);
+    rect.setAttribute('fill', fillColor);
+    return rect;
+  }
+  if (maskType === 'ellipse_mask') {
+    const cx = (p.cx ?? 0.5) * stageW;
+    const cy = (p.cy ?? 0.5) * stageH;
+    const rx = Math.max(0.01, p.rx ?? 0.3) * stageW;
+    const ry = Math.max(0.01, p.ry ?? 0.3) * stageH;
+    const rot = p.rotation ?? 0;
+    const ell = document.createElementNS(SVG_NS, 'ellipse');
+    ell.setAttribute('cx', cx);
+    ell.setAttribute('cy', cy);
+    ell.setAttribute('rx', rx);
+    ell.setAttribute('ry', ry);
+    if (rot) ell.setAttribute('transform', `rotate(${rot} ${cx} ${cy})`);
+    ell.setAttribute('fill', fillColor);
+    return ell;
+  }
+  if (maskType === 'freeform_mask' || maskType === 'polygon_mask') {
     const pts = p.points || [];
-    if (pts.length >= 3) {
-      const poly = pts.map((pt) => {
-        const px = ((pt.x !== undefined ? pt.x : pt[0]) * 100).toFixed(2);
-        const py = ((pt.y !== undefined ? pt.y : pt[1]) * 100).toFixed(2);
-        return `${px}% ${py}%`;
-      }).join(', ');
-      node.style.clipPath = `polygon(${poly})`;
-    } else {
-      node.style.clipPath = '';
-    }
-  } else if (mask.type === 'linear_mask' || mask.type === 'split_mask') {
-    const cx = (p.x ?? 0.5) * 100;
-    const cy = (p.y ?? 0.5) * 100;
-    const deg = p.angle ?? 0;
-    const rad = deg * Math.PI / 180;
+    if (pts.length < 3) return null;
+    const poly = document.createElementNS(SVG_NS, 'polygon');
+    const ptsAttr = pts.map((raw) => {
+      const pt = maskPtXY(raw);
+      return `${(pt.x * stageW).toFixed(2)},${(pt.y * stageH).toFixed(2)}`;
+    }).join(' ');
+    poly.setAttribute('points', ptsAttr);
+    poly.setAttribute('fill', fillColor);
+    return poly;
+  }
+  if (maskType === 'linear_mask' || maskType === 'split_mask') {
+    const cx = (p.x ?? 0.5) * stageW;
+    const cy = (p.y ?? 0.5) * stageH;
+    const rad = (p.angle ?? 0) * Math.PI / 180;
     const dx = Math.cos(rad);
     const dy = Math.sin(rad);
     const nx = -dy;
     const ny = dx;
-    const s = p.inverted ? -1 : 1;
-    const L = 250;
-    const p1x = (cx - L * dx).toFixed(2);
-    const p1y = (cy - L * dy).toFixed(2);
-    const p2x = (cx + L * dx).toFixed(2);
-    const p2y = (cy + L * dy).toFixed(2);
-    const p3x = (cx + L * dx + 2 * L * s * nx).toFixed(2);
-    const p3y = (cy + L * dy + 2 * L * s * ny).toFixed(2);
-    const p4x = (cx - L * dx + 2 * L * s * nx).toFixed(2);
-    const p4y = (cy - L * dy + 2 * L * s * ny).toFixed(2);
-    node.style.clipPath = `polygon(${p1x}% ${p1y}%, ${p2x}% ${p2y}%, ${p3x}% ${p3y}%, ${p4x}% ${p4y}%)`;
+    const L = Math.max(stageW, stageH) * 4;
+    const coords = [
+      [cx - L * dx, cy - L * dy],
+      [cx + L * dx, cy + L * dy],
+      [cx + L * dx + 2 * L * nx, cy + L * dy + 2 * L * ny],
+      [cx - L * dx + 2 * L * nx, cy - L * dy + 2 * L * ny],
+    ];
+    const poly = document.createElementNS(SVG_NS, 'polygon');
+    poly.setAttribute('points', coords.map(([px, py]) => `${px.toFixed(2)},${py.toFixed(2)}`).join(' '));
+    poly.setAttribute('fill', fillColor);
+    return poly;
   }
+  if (maskType === 'mirror_mask') {
+    const cx = (p.cx ?? 0.5) * stageW;
+    const cy = (p.cy ?? 0.5) * stageH;
+    const deg = p.angle ?? 0;
+    const rad = deg * Math.PI / 180;
+    const nx = -Math.sin(rad);
+    const ny = Math.cos(rad);
+    const spanPx = Math.hypot(nx * stageW, ny * stageH);
+    const stripH = Math.max(0.01, p.size ?? 0.35) * spanPx;
+    const longW = Math.hypot(stageW, stageH) * 2.5;
+    const rect = document.createElementNS(SVG_NS, 'rect');
+    rect.setAttribute('x', cx - longW / 2);
+    rect.setAttribute('y', cy - stripH / 2);
+    rect.setAttribute('width', longW);
+    rect.setAttribute('height', stripH);
+    if (deg) rect.setAttribute('transform', `rotate(${deg} ${cx} ${cy})`);
+    rect.setAttribute('fill', fillColor);
+    return rect;
+  }
+  return null;
+}
+
+function applyMask(node, clip, clipTime = 0) {
+  const mask = findClipMask(clip);
+  const defs = ensureMaskDefs();
+  const maskId = `hatcut-mask-${clip.id}`;
+  const featherId = `hatcut-feather-${clip.id}`;
+
+  const oldMask = defs.querySelector(`#${maskId}`);
+  const oldFeather = defs.querySelector(`#${featherId}`);
+
+  if (!mask || !mask.params) {
+    if (oldMask) oldMask.remove();
+    if (oldFeather) oldFeather.remove();
+    node.style.clipPath = '';
+    node.style.maskImage = '';
+    node.style.webkitMaskImage = '';
+    return;
+  }
+
+  const stageNode = $('stage');
+  const stageW = (stageNode && stageNode.clientWidth) || 640;
+  const stageH = (stageNode && stageNode.clientHeight) || 360;
+  const projectW = (state.data && state.data.timeline && state.data.timeline.settings.width) || stageW;
+
+  const p = getEffectiveMaskParams(mask, clipTime);
+  const inverted = !!p.inverted;
+  const featherPx = Math.max(0, Number(p.feathering || 0)) * (stageW / projectW);
+
+  const shapeEl = buildMaskSvgGeometry(
+    mask.type, p, stageW, stageH, inverted ? '#000000' : '#ffffff',
+  );
+  if (!shapeEl) {
+    if (oldMask) oldMask.remove();
+    if (oldFeather) oldFeather.remove();
+    node.style.clipPath = '';
+    node.style.maskImage = '';
+    node.style.webkitMaskImage = '';
+    return;
+  }
+
+  let maskEl = oldMask;
+  if (!maskEl) {
+    maskEl = document.createElementNS(SVG_NS, 'mask');
+    maskEl.id = maskId;
+    defs.appendChild(maskEl);
+  }
+  maskEl.setAttribute('maskUnits', 'userSpaceOnUse');
+  maskEl.setAttribute('maskContentUnits', 'userSpaceOnUse');
+  maskEl.setAttribute('x', '0');
+  maskEl.setAttribute('y', '0');
+  maskEl.setAttribute('width', String(stageW));
+  maskEl.setAttribute('height', String(stageH));
+  maskEl.style.maskType = 'luminance';
+  maskEl.innerHTML = '';
+
+  const bgRect = document.createElementNS(SVG_NS, 'rect');
+  bgRect.setAttribute('x', '-100');
+  bgRect.setAttribute('y', '-100');
+  bgRect.setAttribute('width', String(stageW + 200));
+  bgRect.setAttribute('height', String(stageH + 200));
+  bgRect.setAttribute('fill', inverted ? '#ffffff' : '#000000');
+  maskEl.appendChild(bgRect);
+
+  if (featherPx > 0.1) {
+    let filterEl = oldFeather;
+    if (!filterEl) {
+      filterEl = document.createElementNS(SVG_NS, 'filter');
+      filterEl.id = featherId;
+      defs.appendChild(filterEl);
+    }
+    filterEl.setAttribute('filterUnits', 'userSpaceOnUse');
+    filterEl.setAttribute('x', String(-stageW * 0.25));
+    filterEl.setAttribute('y', String(-stageH * 0.25));
+    filterEl.setAttribute('width', String(stageW * 1.5));
+    filterEl.setAttribute('height', String(stageH * 1.5));
+    filterEl.innerHTML = `<feGaussianBlur edgeMode="duplicate" stdDeviation="${featherPx.toFixed(2)}"/>`;
+
+    const group = document.createElementNS(SVG_NS, 'g');
+    group.setAttribute('filter', `url(#${featherId})`);
+    group.appendChild(shapeEl);
+    maskEl.appendChild(group);
+  } else {
+    if (oldFeather) oldFeather.remove();
+    maskEl.appendChild(shapeEl);
+  }
+
+  node.style.clipPath = '';
+  node.style.maskImage = `url(#${maskId})`;
+  node.style.webkitMaskImage = `url(#${maskId})`;
+  node.style.maskRepeat = 'no-repeat';
+  node.style.maskSize = '100% 100%';
 }
 
 let maskOverlayBound = false;
@@ -498,18 +656,35 @@ let maskOverlayBound = false;
 function ensureMaskOverlay() {
   let svg = $('stage-mask-overlay');
   if (!svg) {
-    svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg = document.createElementNS(SVG_NS, 'svg');
     svg.id = 'stage-mask-overlay';
     svg.className.baseVal = 'stage-mask-overlay';
-    svg.setAttribute('viewBox', '0 0 100 100');
-    svg.setAttribute('preserveAspectRatio', 'none');
     $('stage').appendChild(svg);
   }
+  const stageNode = $('stage');
+  const stageW = (stageNode && stageNode.clientWidth) || 640;
+  const stageH = (stageNode && stageNode.clientHeight) || 360;
+  svg.setAttribute('viewBox', `0 0 ${stageW} ${stageH}`);
+  svg.removeAttribute('preserveAspectRatio');
   if (!maskOverlayBound) {
     maskOverlayBound = true;
     bindMaskOverlayEvents(svg);
   }
   return svg;
+}
+
+function addHandle(parent, cx, cy, cursor, handleId, maskTag, extra = {}) {
+  const circle = document.createElementNS(SVG_NS, 'circle');
+  circle.setAttribute('cx', cx);
+  circle.setAttribute('cy', cy);
+  circle.setAttribute('r', extra.r || '5.5');
+  circle.setAttribute('style', `cursor: ${cursor}`);
+  circle.className.baseVal = `stage-mask-handle${extra.cls ? ' ' + extra.cls : ''}`;
+  circle.dataset.handle = handleId;
+  circle.dataset.mask = maskTag;
+  if (extra.vertexIndex !== undefined) circle.dataset.vertexIndex = String(extra.vertexIndex);
+  parent.appendChild(circle);
+  return circle;
 }
 
 function updateMaskOverlay(clipTime = 0) {
@@ -522,61 +697,57 @@ function updateMaskOverlay(clipTime = 0) {
   const found = state.selected ? clipById(state.selected) : null;
   if (!found || found.track.kind === 'audio') return;
   const clip = found.clip;
-  const mask = (clip.effects || []).find((e) =>
-    e && (e.type === 'rectangle_mask' || e.type === 'ellipse_mask' || e.type === 'freeform_mask' ||
-          e.type === 'polygon_mask' || e.type === 'linear_mask' || e.type === 'split_mask')
-  );
+  const mask = findClipMask(clip);
   if (!mask || !mask.params) return;
 
+  const stageW = stageNode.clientWidth || 640;
+  const stageH = stageNode.clientHeight || 360;
   svg.classList.add('interactive');
+
+  // Subtle dashed frame outline matching mobile/desktop studio bounds (Screenshot 3).
+  const bounds = document.createElementNS(SVG_NS, 'rect');
+  bounds.setAttribute('x', '1');
+  bounds.setAttribute('y', '1');
+  bounds.setAttribute('width', Math.max(2, stageW - 2));
+  bounds.setAttribute('height', Math.max(2, stageH - 2));
+  bounds.className.baseVal = 'stage-mask-bounds';
+  svg.appendChild(bounds);
+
   const p = getEffectiveMaskParams(mask, clipTime);
 
   if (mask.type === 'rectangle_mask') {
-    const x = (p.x ?? 0.2) * 100;
-    const y = (p.y ?? 0.2) * 100;
-    const w = (p.w ?? 0.6) * 100;
-    const h = (p.h ?? 0.6) * 100;
-    const round = (p.round ?? 0) * Math.min(w, h) * 0.5;
+    const x = (p.x ?? 0.2) * stageW;
+    const y = (p.y ?? 0.2) * stageH;
+    const w = (p.w ?? 0.6) * stageW;
+    const h = (p.h ?? 0.6) * stageH;
+    const roundPx = (p.round ?? 0) * Math.min(w, h) * 0.5;
 
-    const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+    const rect = document.createElementNS(SVG_NS, 'rect');
     rect.setAttribute('x', x);
     rect.setAttribute('y', y);
     rect.setAttribute('width', w);
     rect.setAttribute('height', h);
-    rect.setAttribute('rx', round);
-    rect.setAttribute('ry', round);
+    rect.setAttribute('rx', roundPx);
+    rect.setAttribute('ry', roundPx);
     rect.className.baseVal = 'stage-mask-path';
     svg.appendChild(rect);
 
-    const handles = [
-      { id: 'nw', cx: x, cy: y, cursor: 'nwse-resize' },
-      { id: 'ne', cx: x + w, cy: y, cursor: 'nesw-resize' },
-      { id: 'se', cx: x + w, cy: y + h, cursor: 'nwse-resize' },
-      { id: 'sw', cx: x, cy: y + h, cursor: 'nesw-resize' },
-      { id: 'center', cx: x + w / 2, cy: y + h / 2, cursor: 'move' },
-    ];
-    for (const hInfo of handles) {
-      const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-      circle.setAttribute('cx', hInfo.cx);
-      circle.setAttribute('cy', hInfo.cy);
-      circle.setAttribute('r', hInfo.id === 'center' ? '2.5' : '2');
-      circle.setAttribute('style', `cursor: ${hInfo.cursor}`);
-      circle.className.baseVal = 'stage-mask-handle';
-      circle.dataset.handle = hInfo.id;
-      circle.dataset.mask = 'rectangle';
-      svg.appendChild(circle);
-    }
+    addHandle(svg, x, y, 'nwse-resize', 'nw', 'rectangle');
+    addHandle(svg, x + w, y, 'nesw-resize', 'ne', 'rectangle');
+    addHandle(svg, x + w, y + h, 'nwse-resize', 'se', 'rectangle');
+    addHandle(svg, x, y + h, 'nesw-resize', 'sw', 'rectangle');
+    addHandle(svg, x + w / 2, y + h / 2, 'move', 'center', 'rectangle', { r: '6.5', cls: 'active' });
   } else if (mask.type === 'ellipse_mask') {
-    const cx = (p.cx ?? 0.5) * 100;
-    const cy = (p.cy ?? 0.5) * 100;
-    const rx = (p.rx ?? 0.3) * 100;
-    const ry = (p.ry ?? 0.3) * 100;
+    const cx = (p.cx ?? 0.5) * stageW;
+    const cy = (p.cy ?? 0.5) * stageH;
+    const rx = (p.rx ?? 0.3) * stageW;
+    const ry = (p.ry ?? 0.3) * stageH;
     const rot = p.rotation ?? 0;
 
-    const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+    const g = document.createElementNS(SVG_NS, 'g');
     g.setAttribute('transform', `rotate(${rot} ${cx} ${cy})`);
 
-    const ell = document.createElementNS('http://www.w3.org/2000/svg', 'ellipse');
+    const ell = document.createElementNS(SVG_NS, 'ellipse');
     ell.setAttribute('cx', cx);
     ell.setAttribute('cy', cy);
     ell.setAttribute('rx', rx);
@@ -584,83 +755,179 @@ function updateMaskOverlay(clipTime = 0) {
     ell.className.baseVal = 'stage-mask-path';
     g.appendChild(ell);
 
-    const handles = [
-      { id: 'e', cx: cx + rx, cy: cy, cursor: 'ew-resize' },
-      { id: 'w', cx: cx - rx, cy: cy, cursor: 'ew-resize' },
-      { id: 's', cx: cx, cy: cy + ry, cursor: 'ns-resize' },
-      { id: 'n', cx: cx, cy: cy - ry, cursor: 'ns-resize' },
-      { id: 'center', cx: cx, cy: cy, cursor: 'move' },
-    ];
-    for (const hInfo of handles) {
-      const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-      circle.setAttribute('cx', hInfo.cx);
-      circle.setAttribute('cy', hInfo.cy);
-      circle.setAttribute('r', hInfo.id === 'center' ? '2.5' : '2');
-      circle.setAttribute('style', `cursor: ${hInfo.cursor}`);
-      circle.className.baseVal = 'stage-mask-handle';
-      circle.dataset.handle = hInfo.id;
-      circle.dataset.mask = 'ellipse';
-      g.appendChild(circle);
-    }
+    // Rotation stem & handle
+    const rotLine = document.createElementNS(SVG_NS, 'line');
+    rotLine.setAttribute('x1', cx);
+    rotLine.setAttribute('y1', cy - ry);
+    rotLine.setAttribute('x2', cx);
+    rotLine.setAttribute('y2', cy - ry - 26);
+    rotLine.className.baseVal = 'stage-mask-line';
+    g.appendChild(rotLine);
+
+    addHandle(g, cx + rx, cy, 'ew-resize', 'e', 'ellipse');
+    addHandle(g, cx - rx, cy, 'ew-resize', 'w', 'ellipse');
+    addHandle(g, cx, cy + ry, 'ns-resize', 's', 'ellipse');
+    addHandle(g, cx, cy - ry, 'ns-resize', 'n', 'ellipse');
+    addHandle(g, cx, cy - ry - 26, 'grab', 'rotate', 'ellipse', { r: '5.5', cls: 'rot-handle' });
+    addHandle(g, cx, cy, 'move', 'center', 'ellipse', { r: '6.5', cls: 'active' });
     svg.appendChild(g);
   } else if (mask.type === 'freeform_mask' || mask.type === 'polygon_mask') {
     const pts = p.points || [];
     if (pts.length >= 2) {
-      const poly = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
-      const ptsAttr = pts.map((pt) => `${((pt.x !== undefined ? pt.x : pt[0]) * 100).toFixed(2)},${((pt.y !== undefined ? pt.y : pt[1]) * 100).toFixed(2)}`).join(' ');
+      const poly = document.createElementNS(SVG_NS, pts.length >= 3 ? 'polygon' : 'polyline');
+      const ptsAttr = pts.map((raw) => {
+        const pt = maskPtXY(raw);
+        return `${(pt.x * stageW).toFixed(2)},${(pt.y * stageH).toFixed(2)}`;
+      }).join(' ');
       poly.setAttribute('points', ptsAttr);
       poly.className.baseVal = 'stage-mask-path';
       svg.appendChild(poly);
     }
 
-    pts.forEach((pt, idx) => {
-      const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-      circle.setAttribute('cx', (pt.x !== undefined ? pt.x : pt[0]) * 100);
-      circle.setAttribute('cy', (pt.y !== undefined ? pt.y : pt[1]) * 100);
-      circle.setAttribute('r', '2.2');
-      circle.setAttribute('style', 'cursor: move');
-      circle.className.baseVal = 'stage-mask-handle';
-      circle.dataset.handle = 'vertex';
-      circle.dataset.vertexIndex = String(idx);
-      circle.dataset.mask = 'freeform';
-      svg.appendChild(circle);
+    const activeIdx = pts.length > 0 ? Math.max(0, Math.min(pts.length - 1, state.selectedMaskPoint || 0)) : -1;
+    pts.forEach((raw, idx) => {
+      const pt = maskPtXY(raw);
+      const vx = pt.x * stageW;
+      const vy = pt.y * stageH;
+      const isActive = idx === activeIdx;
+      addHandle(svg, vx, vy, 'move', 'vertex', 'freeform', {
+        vertexIndex: idx,
+        r: isActive ? '7.5' : '5.5',
+        cls: isActive ? 'active' : '',
+      });
+      if (pts.length <= 26) {
+        const lbl = document.createElementNS(SVG_NS, 'text');
+        lbl.setAttribute('x', vx);
+        lbl.setAttribute('y', vy < 24 ? vy + 16 : vy - 14);
+        lbl.className.baseVal = 'stage-mask-label';
+        lbl.textContent = String.fromCharCode(65 + idx);
+        svg.appendChild(lbl);
+      }
     });
   } else if (mask.type === 'linear_mask' || mask.type === 'split_mask') {
-    const cx = (p.x ?? 0.5) * 100;
-    const cy = (p.y ?? 0.5) * 100;
+    const cx = (p.x ?? 0.5) * stageW;
+    const cy = (p.y ?? 0.5) * stageH;
     const deg = p.angle ?? 0;
     const rad = deg * Math.PI / 180;
     const dx = Math.cos(rad);
     const dy = Math.sin(rad);
+    const nx = -dy;
+    const ny = dx;
+    const L = Math.max(stageW, stageH) * 2;
 
-    const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
-    line.setAttribute('x1', cx - 200 * dx);
-    line.setAttribute('y1', cy - 200 * dy);
-    line.setAttribute('x2', cx + 200 * dx);
-    line.setAttribute('y2', cy + 200 * dy);
-    line.className.baseVal = 'stage-mask-line';
+    const line = document.createElementNS(SVG_NS, 'line');
+    line.setAttribute('x1', cx - L * dx);
+    line.setAttribute('y1', cy - L * dy);
+    line.setAttribute('x2', cx + L * dx);
+    line.setAttribute('y2', cy + L * dy);
+    line.className.baseVal = 'stage-mask-line solid';
     svg.appendChild(line);
 
-    const centerCircle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-    centerCircle.setAttribute('cx', cx);
-    centerCircle.setAttribute('cy', cy);
-    centerCircle.setAttribute('r', '2.5');
-    centerCircle.setAttribute('style', 'cursor: move');
-    centerCircle.className.baseVal = 'stage-mask-handle';
-    centerCircle.dataset.handle = 'center';
-    centerCircle.dataset.mask = 'linear';
-    svg.appendChild(centerCircle);
+    // Direction stem indicating visible side
+    const sideDir = p.inverted ? -1 : 1;
+    const featherMarker = document.createElementNS(SVG_NS, 'line');
+    featherMarker.setAttribute('x1', cx);
+    featherMarker.setAttribute('y1', cy);
+    featherMarker.setAttribute('x2', cx + 24 * sideDir * nx);
+    featherMarker.setAttribute('y2', cy + 24 * sideDir * ny);
+    featherMarker.className.baseVal = 'stage-mask-line';
+    svg.appendChild(featherMarker);
 
-    const rotCircle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-    rotCircle.setAttribute('cx', cx + 25 * dx);
-    rotCircle.setAttribute('cy', cy + 25 * dy);
-    rotCircle.setAttribute('r', '2');
-    rotCircle.setAttribute('style', 'cursor: grab');
-    rotCircle.className.baseVal = 'stage-mask-handle';
-    rotCircle.dataset.handle = 'rotate';
-    rotCircle.dataset.mask = 'linear';
-    svg.appendChild(rotCircle);
+    addHandle(svg, cx + 65 * dx, cy + 65 * dy, 'grab', 'rotate', 'linear', { r: '5.5', cls: 'rot-handle' });
+    addHandle(svg, cx, cy, 'move', 'center', 'linear', { r: '6.5', cls: 'active' });
+  } else if (mask.type === 'mirror_mask') {
+    const cx = (p.cx ?? 0.5) * stageW;
+    const cy = (p.cy ?? 0.5) * stageH;
+    const deg = p.angle ?? 0;
+    const rad = deg * Math.PI / 180;
+    const dx = Math.cos(rad);
+    const dy = Math.sin(rad);
+    const nx = -dy;
+    const ny = dx;
+    const spanPx = Math.hypot(nx * stageW, ny * stageH);
+    const halfPx = Math.max(0.01, p.size ?? 0.35) * spanPx * 0.5;
+    const L = Math.max(stageW, stageH) * 2;
+
+    for (const sign of [-1, 1]) {
+      const lx = cx + sign * halfPx * nx;
+      const ly = cy + sign * halfPx * ny;
+      const line = document.createElementNS(SVG_NS, 'line');
+      line.setAttribute('x1', lx - L * dx);
+      line.setAttribute('y1', ly - L * dy);
+      line.setAttribute('x2', lx + L * dx);
+      line.setAttribute('y2', ly + L * dy);
+      line.className.baseVal = 'stage-mask-line solid';
+      svg.appendChild(line);
+
+      addHandle(svg, lx, ly, 'ns-resize', 'mirror-width', 'mirror', { r: '5.2' });
+    }
+    addHandle(svg, cx + 65 * dx, cy + 65 * dy, 'grab', 'rotate', 'mirror', { r: '5.5', cls: 'rot-handle' });
+    addHandle(svg, cx, cy, 'move', 'center', 'mirror', { r: '6.5', cls: 'active' });
   }
+}
+
+function liveUpdateMaskCoordsUI(clip, clipTime) {
+  const mask = findClipMask(clip);
+  if (!mask) return;
+  const p = getEffectiveMaskParams(mask, clipTime);
+  const settings = (state.data && state.data.timeline && state.data.timeline.settings) || { width: 1920, height: 1080 };
+  const W = settings.width || 1920;
+  const H = settings.height || 1080;
+
+  if (mask.type === 'freeform_mask' || mask.type === 'polygon_mask') {
+    const pts = p.points || [];
+    const idx = Math.max(0, Math.min(pts.length - 1, state.selectedMaskPoint || 0));
+    if (pts[idx]) {
+      const pt = maskPtXY(pts[idx]);
+      const px = Math.round((pt.x - 0.5) * W);
+      const py = Math.round((0.5 - pt.y) * H);
+      if ($('mask-pt-x')) $('mask-pt-x').value = px;
+      if ($('mask-pt-x-num')) $('mask-pt-x-num').value = px;
+      if ($('mask-pt-y')) $('mask-pt-y').value = py;
+      if ($('mask-pt-y-num')) $('mask-pt-y-num').value = py;
+      const titleEl = $('mask-anchor-label');
+      if (titleEl) titleEl.textContent = `Anchor Point ${String.fromCharCode(65 + idx)}`;
+    }
+  } else if (mask.type === 'rectangle_mask') {
+    if ($('mask-rect-x')) $('mask-rect-x').value = Number(p.x ?? 0.2).toFixed(2);
+    if ($('mask-rect-y')) $('mask-rect-y').value = Number(p.y ?? 0.2).toFixed(2);
+    if ($('mask-rect-w')) $('mask-rect-w').value = Number(p.w ?? 0.6).toFixed(2);
+    if ($('mask-rect-h')) $('mask-rect-h').value = Number(p.h ?? 0.6).toFixed(2);
+  } else if (mask.type === 'ellipse_mask') {
+    if ($('mask-ell-cx')) $('mask-ell-cx').value = Number(p.cx ?? 0.5).toFixed(2);
+    if ($('mask-ell-cy')) $('mask-ell-cy').value = Number(p.cy ?? 0.5).toFixed(2);
+    if ($('mask-ell-rx')) $('mask-ell-rx').value = Number(p.rx ?? 0.3).toFixed(2);
+    if ($('mask-ell-ry')) $('mask-ell-ry').value = Number(p.ry ?? 0.3).toFixed(2);
+    if ($('mask-ell-rot')) $('mask-ell-rot').value = Math.round(p.rotation ?? 0);
+  } else if (mask.type === 'linear_mask' || mask.type === 'split_mask') {
+    if ($('mask-lin-x')) $('mask-lin-x').value = Number(p.x ?? 0.5).toFixed(2);
+    if ($('mask-lin-y')) $('mask-lin-y').value = Number(p.y ?? 0.5).toFixed(2);
+    if ($('mask-lin-angle')) $('mask-lin-angle').value = Math.round(p.angle ?? 0);
+  } else if (mask.type === 'mirror_mask') {
+    if ($('mask-mir-cx')) $('mask-mir-cx').value = Number(p.cx ?? 0.5).toFixed(2);
+    if ($('mask-mir-cy')) $('mask-mir-cy').value = Number(p.cy ?? 0.5).toFixed(2);
+    if ($('mask-mir-size')) $('mask-mir-size').value = Number(p.size ?? 0.35).toFixed(2);
+    if ($('mask-mir-angle')) $('mask-mir-angle').value = Math.round(p.angle ?? 0);
+  }
+}
+
+function resolveEditableMaskTarget(mask, clipTime) {
+  mask.params = mask.params || {};
+  const kfs = mask.keyframes || [];
+  if (kfs.length === 0) return mask.params;
+  let activeKf = kfs.find((kf) => Math.abs(kf.time - clipTime) < 0.08);
+  if (!activeKf) {
+    const eff = getEffectiveMaskParams(mask, clipTime);
+    activeKf = {
+      time: Math.round(clipTime * 100) / 100,
+      params: JSON.parse(JSON.stringify(eff)),
+    };
+    kfs.push(activeKf);
+    kfs.sort((a, b) => a.time - b.time);
+    mask.keyframes = kfs;
+  }
+  activeKf.params = activeKf.params || {};
+  return activeKf.params;
 }
 
 function bindMaskOverlayEvents(svg) {
@@ -668,10 +935,7 @@ function bindMaskOverlayEvents(svg) {
     const found = state.selected ? clipById(state.selected) : null;
     if (!found) return;
     const clip = found.clip;
-    const mask = (clip.effects || []).find((e) =>
-      e && (e.type === 'rectangle_mask' || e.type === 'ellipse_mask' || e.type === 'freeform_mask' ||
-            e.type === 'polygon_mask' || e.type === 'linear_mask' || e.type === 'split_mask')
-    );
+    const mask = findClipMask(clip);
     if (!mask || !mask.params) return;
 
     const handleNode = event.target.closest('.stage-mask-handle');
@@ -683,9 +947,12 @@ function bindMaskOverlayEvents(svg) {
       event.stopPropagation();
       const nx = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
       const ny = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
-      mask.params.points = mask.params.points || [];
-      mask.params.points.push({ x: Math.round(nx * 1000) / 1000, y: Math.round(ny * 1000) / 1000 });
-      api(`/api/clip/${clip.id}`, { method: 'POST', body: { effects: clip.effects } })
+      const nextEffects = JSON.parse(JSON.stringify(clip.effects));
+      const nextMask = nextEffects.find((e) => e && MASK_EFFECT_TYPES.has(e.type));
+      nextMask.params.points = nextMask.params.points || [];
+      nextMask.params.points.push({ x: Math.round(nx * 1000) / 1000, y: Math.round(ny * 1000) / 1000 });
+      state.selectedMaskPoint = nextMask.params.points.length - 1;
+      api(`/api/clip/${clip.id}`, { method: 'POST', body: { effects: nextEffects } })
         .then((result) => { applyState(result.state); })
         .catch((err) => toast(err.message, 'bad'));
       return;
@@ -695,64 +962,86 @@ function bindMaskOverlayEvents(svg) {
     event.preventDefault();
     event.stopPropagation();
 
+    const preDragSnapshot = JSON.parse(JSON.stringify(state.data));
     const handleId = handleNode.dataset.handle;
     const vertexIndex = handleNode.dataset.vertexIndex !== undefined ? parseInt(handleNode.dataset.vertexIndex, 10) : null;
+    if (vertexIndex !== null && vertexIndex !== state.selectedMaskPoint) {
+      state.selectedMaskPoint = vertexIndex;
+    }
+
     const startX = event.clientX;
     const startY = event.clientY;
-
-    const clipTime = Math.max(0, (state.playhead - clip.start) * (clip.speed || 1));
-    const kfs = mask.keyframes || [];
-    let activeKf = kfs.find((kf) => Math.abs(kf.time - clipTime) < 0.08);
-
-    const initialParams = JSON.parse(JSON.stringify(activeKf ? activeKf.params : mask.params));
-    const targetParams = activeKf ? activeKf.params : mask.params;
+    const clipTime = clipTimelineOffset(clip, state.playhead);
+    const targetParams = resolveEditableMaskTarget(mask, clipTime);
+    const initialParams = JSON.parse(JSON.stringify(targetParams));
+    let moved = false;
 
     const onMove = (moveEvent) => {
+      moved = true;
       const dx = (moveEvent.clientX - startX) / rect.width;
       const dy = (moveEvent.clientY - startY) / rect.height;
 
       if (mask.type === 'rectangle_mask') {
+        const ix = initialParams.x ?? 0.2;
+        const iy = initialParams.y ?? 0.2;
+        const iw = initialParams.w ?? 0.6;
+        const ih = initialParams.h ?? 0.6;
         if (handleId === 'center') {
-          targetParams.x = Math.max(0, Math.min(1 - (initialParams.w || 0.6), (initialParams.x || 0.2) + dx));
-          targetParams.y = Math.max(0, Math.min(1 - (initialParams.h || 0.6), (initialParams.y || 0.2) + dy));
+          targetParams.x = Math.max(0, Math.min(1 - iw, ix + dx));
+          targetParams.y = Math.max(0, Math.min(1 - ih, iy + dy));
         } else if (handleId === 'se') {
-          targetParams.w = Math.max(0.05, Math.min(1 - (initialParams.x || 0.2), (initialParams.w || 0.6) + dx));
-          targetParams.h = Math.max(0.05, Math.min(1 - (initialParams.y || 0.2), (initialParams.h || 0.6) + dy));
+          targetParams.w = Math.max(0.04, Math.min(1 - ix, iw + dx));
+          targetParams.h = Math.max(0.04, Math.min(1 - iy, ih + dy));
         } else if (handleId === 'nw') {
-          const newX = Math.max(0, Math.min((initialParams.x || 0.2) + (initialParams.w || 0.6) - 0.05, (initialParams.x || 0.2) + dx));
-          const newY = Math.max(0, Math.min((initialParams.y || 0.2) + (initialParams.h || 0.6) - 0.05, (initialParams.y || 0.2) + dy));
-          targetParams.w = (initialParams.x || 0.2) + (initialParams.w || 0.6) - newX;
-          targetParams.h = (initialParams.y || 0.2) + (initialParams.h || 0.6) - newY;
+          const newX = Math.max(0, Math.min(ix + iw - 0.04, ix + dx));
+          const newY = Math.max(0, Math.min(iy + ih - 0.04, iy + dy));
+          targetParams.w = ix + iw - newX;
+          targetParams.h = iy + ih - newY;
           targetParams.x = newX;
           targetParams.y = newY;
         } else if (handleId === 'ne') {
-          const newY = Math.max(0, Math.min((initialParams.y || 0.2) + (initialParams.h || 0.6) - 0.05, (initialParams.y || 0.2) + dy));
-          targetParams.w = Math.max(0.05, Math.min(1 - (initialParams.x || 0.2), (initialParams.w || 0.6) + dx));
-          targetParams.h = (initialParams.y || 0.2) + (initialParams.h || 0.6) - newY;
+          const newY = Math.max(0, Math.min(iy + ih - 0.04, iy + dy));
+          targetParams.w = Math.max(0.04, Math.min(1 - ix, iw + dx));
+          targetParams.h = iy + ih - newY;
           targetParams.y = newY;
         } else if (handleId === 'sw') {
-          const newX = Math.max(0, Math.min((initialParams.x || 0.2) + (initialParams.w || 0.6) - 0.05, (initialParams.x || 0.2) + dx));
-          targetParams.w = (initialParams.x || 0.2) + (initialParams.w || 0.6) - newX;
-          targetParams.h = Math.max(0.05, Math.min(1 - (initialParams.y || 0.2), (initialParams.h || 0.6) + dy));
+          const newX = Math.max(0, Math.min(ix + iw - 0.04, ix + dx));
+          targetParams.w = ix + iw - newX;
+          targetParams.h = Math.max(0.04, Math.min(1 - iy, ih + dy));
           targetParams.x = newX;
         }
       } else if (mask.type === 'ellipse_mask') {
+        const icx = initialParams.cx ?? 0.5;
+        const icy = initialParams.cy ?? 0.5;
         if (handleId === 'center') {
-          targetParams.cx = Math.max(0, Math.min(1, (initialParams.cx || 0.5) + dx));
-          targetParams.cy = Math.max(0, Math.min(1, (initialParams.cy || 0.5) + dy));
-        } else if (handleId === 'e' || handleId === 'w') {
-          targetParams.rx = Math.max(0.02, Math.min(0.5, (initialParams.rx || 0.3) + (handleId === 'e' ? dx : -dx)));
-        } else if (handleId === 's' || handleId === 'n') {
-          targetParams.ry = Math.max(0.02, Math.min(0.5, (initialParams.ry || 0.3) + (handleId === 's' ? dy : -dy)));
+          targetParams.cx = Math.max(0, Math.min(1, icx + dx));
+          targetParams.cy = Math.max(0, Math.min(1, icy + dy));
+        } else if (handleId === 'rotate') {
+          const curX = moveEvent.clientX - rect.left;
+          const curY = moveEvent.clientY - rect.top;
+          const origCX = icx * rect.width;
+          const origCY = icy * rect.height;
+          const deg = Math.round(Math.atan2(curY - origCY, curX - origCX) * 180 / Math.PI + 90);
+          targetParams.rotation = ((deg + 180) % 360 + 360) % 360 - 180;
+        } else {
+          // Project drag delta into ellipse's local rotated axis frame
+          const rotRad = (initialParams.rotation ?? 0) * Math.PI / 180;
+          const pxDx = moveEvent.clientX - startX;
+          const pxDy = moveEvent.clientY - startY;
+          const localX = pxDx * Math.cos(rotRad) + pxDy * Math.sin(rotRad);
+          const localY = -pxDx * Math.sin(rotRad) + pxDy * Math.cos(rotRad);
+          if (handleId === 'e' || handleId === 'w') {
+            targetParams.rx = Math.max(0.02, Math.min(1.0, (initialParams.rx ?? 0.3) + (handleId === 'e' ? localX : -localX) / rect.width));
+          } else if (handleId === 's' || handleId === 'n') {
+            targetParams.ry = Math.max(0.02, Math.min(1.0, (initialParams.ry ?? 0.3) + (handleId === 's' ? localY : -localY) / rect.height));
+          }
         }
       } else if (mask.type === 'freeform_mask' || mask.type === 'polygon_mask') {
         if (vertexIndex !== null && initialParams.points && initialParams.points[vertexIndex]) {
-          const orig = initialParams.points[vertexIndex];
-          const ox = orig.x !== undefined ? orig.x : orig[0];
-          const oy = orig.y !== undefined ? orig.y : orig[1];
+          const orig = maskPtXY(initialParams.points[vertexIndex]);
           targetParams.points[vertexIndex] = {
-            x: Math.max(0, Math.min(1, Math.round((ox + dx) * 1000) / 1000)),
-            y: Math.max(0, Math.min(1, Math.round((oy + dy) * 1000) / 1000)),
+            x: Math.max(0, Math.min(1, Math.round((orig.x + dx) * 1000) / 1000)),
+            y: Math.max(0, Math.min(1, Math.round((orig.y + dy) * 1000) / 1000)),
           };
         }
       } else if (mask.type === 'linear_mask' || mask.type === 'split_mask') {
@@ -760,25 +1049,56 @@ function bindMaskOverlayEvents(svg) {
           targetParams.x = Math.max(0, Math.min(1, (initialParams.x ?? 0.5) + dx));
           targetParams.y = Math.max(0, Math.min(1, (initialParams.y ?? 0.5) + dy));
         } else if (handleId === 'rotate') {
-          const currentMouseX = moveEvent.clientX - rect.left;
-          const currentMouseY = moveEvent.clientY - rect.top;
-          const origCenterX = (initialParams.x ?? 0.5) * rect.width;
-          const origCenterY = (initialParams.y ?? 0.5) * rect.height;
-          const angleRad = Math.atan2(currentMouseY - origCenterY, currentMouseX - origCenterX);
-          targetParams.angle = Math.round(angleRad * 180 / Math.PI);
+          const curX = moveEvent.clientX - rect.left;
+          const curY = moveEvent.clientY - rect.top;
+          const origCX = (initialParams.x ?? 0.5) * rect.width;
+          const origCY = (initialParams.y ?? 0.5) * rect.height;
+          targetParams.angle = Math.round(Math.atan2(curY - origCY, curX - origCX) * 180 / Math.PI);
+        }
+      } else if (mask.type === 'mirror_mask') {
+        const icx = initialParams.cx ?? 0.5;
+        const icy = initialParams.cy ?? 0.5;
+        if (handleId === 'center') {
+          targetParams.cx = Math.max(0, Math.min(1, icx + dx));
+          targetParams.cy = Math.max(0, Math.min(1, icy + dy));
+        } else if (handleId === 'rotate') {
+          const curX = moveEvent.clientX - rect.left;
+          const curY = moveEvent.clientY - rect.top;
+          const origCX = icx * rect.width;
+          const origCY = icy * rect.height;
+          targetParams.angle = Math.round(Math.atan2(curY - origCY, curX - origCX) * 180 / Math.PI);
+        } else if (handleId === 'mirror-width') {
+          const rad = (initialParams.angle ?? 0) * Math.PI / 180;
+          const nx = -Math.sin(rad);
+          const ny = Math.cos(rad);
+          const curX = moveEvent.clientX - rect.left;
+          const curY = moveEvent.clientY - rect.top;
+          const distPx = Math.abs(nx * (curX - icx * rect.width) + ny * (curY - icy * rect.height));
+          const spanPx = Math.max(1, Math.hypot(nx * rect.width, ny * rect.height));
+          targetParams.size = Math.max(0.02, Math.min(1.0, (2 * distPx) / spanPx));
         }
       }
 
       const layer = stage.layers.get(clip.id);
       if (layer) applyMask(layer, clip, clipTime);
       updateMaskOverlay(clipTime);
+      liveUpdateMaskCoordsUI(clip, clipTime);
     };
 
     const onUp = () => {
       document.removeEventListener('mousemove', onMove);
       document.removeEventListener('mouseup', onUp);
+      if (!moved) {
+        // Just clicked a vertex handle — refresh Inspector to highlight Anchor Point
+        renderInspector();
+        updateMaskOverlay(clipTime);
+        return;
+      }
       api(`/api/clip/${clip.id}`, { method: 'POST', body: { effects: clip.effects } })
-        .then((result) => { applyState(result.state); })
+        .then((result) => {
+          pushUndo(preDragSnapshot);
+          applyState(result.state, { skipHistory: true });
+        })
         .catch((err) => toast(err.message, 'bad'));
     };
 
@@ -840,7 +1160,7 @@ function syncStage(t, playing) {
     } else if (!node.paused) {
       node.pause();
     }
-    const clipTime = Math.max(0, (t - clip.start) * (clip.speed || 1));
+    const clipTime = clipTimelineOffset(clip, t);
     applyTransform(node, clip, settings.width, stageW, clipTime);
     applyMask(node, clip, clipTime);
   }
@@ -904,7 +1224,7 @@ function syncStage(t, playing) {
 
   $('stage-empty').classList.toggle('hidden', videos.length + texts.length > 0);
   const selClip = state.selected ? (clipById(state.selected) || {}).clip : null;
-  const selTime = selClip ? Math.max(0, (t - selClip.start) * (selClip.speed || 1)) : 0;
+  const selTime = selClip ? clipTimelineOffset(selClip, t) : 0;
   updateMaskOverlay(selTime);
 }
 
@@ -939,6 +1259,36 @@ function setPlaying(value) {
   }
 }
 
+function syncInspectorMaskPlayhead(t) {
+  const found = state.selected ? clipById(state.selected) : null;
+  if (!found || found.track.kind === 'audio') return;
+  const clip = found.clip;
+  const clipTime = clipTimelineOffset(clip, t);
+
+  // Don't fight active user typing/dragging inside the Inspector inputs.
+  const active = document.activeElement;
+  if (!active || !active.closest || !active.closest('#mask-studio-section')) {
+    liveUpdateMaskCoordsUI(clip, clipTime);
+  }
+
+  const mask = findClipMask(clip);
+  if (mask) {
+    const kfs = mask.keyframes || [];
+    const isAtKf = kfs.some((kf) => Math.abs(kf.time - clipTime) < 0.08);
+    const diamond = $('mask-kf-diamond');
+    if (diamond) diamond.classList.toggle('active', isAtKf);
+    const kfBtn = $('btn-kf-toggle');
+    if (kfBtn) {
+      kfBtn.textContent = isAtKf ? '◆ Remove Keyframe' : '◇ Add Keyframe';
+      kfBtn.classList.toggle('active', isAtKf);
+    }
+    document.querySelectorAll('[data-kf-time]').forEach((el) => {
+      const kt = parseFloat(el.dataset.kfTime);
+      el.classList.toggle('active', Math.abs(kt - clipTime) < 0.08);
+    });
+  }
+}
+
 function seek(t, { keepPlaying = null } = {}) {
   const total = state.data ? state.data.duration : 0;
   state.playhead = Math.max(0, Math.min(total, t));
@@ -946,6 +1296,7 @@ function seek(t, { keepPlaying = null } = {}) {
   syncStage(state.playhead, state.playing);
   paintPlayhead();
   updateTimecode();
+  syncInspectorMaskPlayhead(state.playhead);
 }
 
 function updateTimecode() {
@@ -1390,7 +1741,7 @@ function bindTimelineEvents() {
         body: {
           path, start,
           with_audio: track ? track.kind !== 'text' : true,
-          track_id: track && track.kind === 'video' ? track.id : null,
+          track_id: track && (track.kind === 'video' || track.kind === 'audio') ? track.id : null,
         },
       }).then((result) => {
         applyState(result.state);
@@ -1519,7 +1870,11 @@ function startDrag(event, clipId, mode) {
   event.preventDefault();
   const found = clipById(clipId);
   if (!found) return;
-  const { clip } = found;
+  const { clip, track } = found;
+  if (track && track.locked) {
+    toast(`Track ${track.name} is locked`, 'bad');
+    return;
+  }
   const startX = event.clientX;
   const pps = state.pxPerSecond;
   const snapGuide = $('snap-guide');
@@ -1530,6 +1885,10 @@ function startDrag(event, clipId, mode) {
     for (const cid of state.selectedClips) {
       const f = clipById(cid);
       if (f) {
+        if (f.track && f.track.locked) {
+          toast(`Track ${f.track.name} is locked`, 'bad');
+          return;
+        }
         const cNode = $('tracks').querySelector(`[data-clip="${cid}"]`);
         movingClips.push({ clip: f.clip, node: cNode, originalStart: f.clip.start });
       }
@@ -1551,8 +1910,10 @@ function startDrag(event, clipId, mode) {
     if (mode === 'move') {
       const targetStart = original.start + rawDelta;
       const snapResult = findSnap(targetStart, clip.duration, movingIds);
-      const effectiveStart = snapResult.snapped ? snapResult.time : Math.max(0, targetStart);
-      finalDelta = effectiveStart - original.start;
+      const minGroupStart = Math.min(...movingClips.map((m) => m.originalStart));
+      let delta = (snapResult.snapped ? snapResult.time : targetStart) - original.start;
+      delta = Math.max(-minGroupStart, delta);
+      finalDelta = delta;
 
       if (snapResult.snapped && snapGuide) {
         snapGuide.style.left = `${snapResult.snapTarget * pps}px`;
@@ -1583,11 +1944,13 @@ function startDrag(event, clipId, mode) {
       state.statusPreview = effectiveDur;
     } else {
       // mode === 'left' (trim in-point)
-      const shift = Math.max(-original.in_point / (clip.speed || 1),
-                             Math.min(original.duration - 0.02, rawDelta));
+      const minShift = Math.max(-original.start, -(original.in_point || 0) / (clip.speed || 1));
+      const maxShift = original.duration - 0.02;
+      const clampShift = (v) => Math.max(minShift, Math.min(maxShift, v));
+      const shift = clampShift(rawDelta);
       const targetStart = original.start + shift;
       const snapResult = findSnap(targetStart, 0, movingIds);
-      const effectiveShift = snapResult.snapped ? (snapResult.snapTarget - original.start) : shift;
+      const effectiveShift = snapResult.snapped ? clampShift(snapResult.snapTarget - original.start) : shift;
 
       if (snapResult.snapped && snapGuide) {
         snapGuide.style.left = `${snapResult.snapTarget * pps}px`;
@@ -1778,7 +2141,7 @@ function renderInspector() {
         </label>
         ${(() => {
           const kfs = (clip.transform_keyframes || []).slice().sort((a, b) => (a.time || 0) - (b.time || 0));
-          const clipPlayheadOffset = Math.max(0, Math.min(clip.duration, (state.playhead - clip.start) * (clip.speed || 1)));
+          const clipPlayheadOffset = Math.min(clip.duration, clipTimelineOffset(clip, state.playhead));
           const activeKf = kfs.find((k) => Math.abs((k.time || 0) - clipPlayheadOffset) < 0.08);
           return `
             <div class="keyframe-bar" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--line);">
@@ -1898,131 +2261,205 @@ function renderInspector() {
         ` : ''}
       </div>`;
 
-    // Mask section
-    const currentMask = (clip.effects || []).find((e) =>
-      e && (e.type === 'rectangle_mask' || e.type === 'ellipse_mask' || e.type === 'freeform_mask' ||
-            e.type === 'polygon_mask' || e.type === 'linear_mask' || e.type === 'split_mask')
-    ) || null;
+    // Mask Studio section
+    const currentMask = findClipMask(clip);
     let maskType = 'none';
     if (currentMask) {
       if (currentMask.type === 'polygon_mask') maskType = 'freeform';
       else if (currentMask.type === 'split_mask' || currentMask.type === 'linear_mask') maskType = 'linear';
       else maskType = currentMask.type.replace('_mask', '');
     }
-    const mp = (currentMask && currentMask.params) || {};
+    const maskClipTime = clipTimelineOffset(clip, state.playhead);
+    const mp = currentMask ? getEffectiveMaskParams(currentMask, maskClipTime) : {};
+    const projSettings = (state.data && state.data.timeline && state.data.timeline.settings) || { width: 1920, height: 1080 };
+    const halfW = Math.round((projSettings.width || 1920) / 2);
+    const halfH = Math.round((projSettings.height || 1080) / 2);
+
+    const presetCards = [
+      {
+        id: 'none', label: 'None',
+        icon: '<svg viewBox="0 0 24 24" stroke-width="1.8"><circle cx="12" cy="12" r="8"/><line x1="6.5" y1="6.5" x2="17.5" y2="17.5"/></svg>',
+      },
+      {
+        id: 'freeform', label: 'Custom',
+        icon: '<svg viewBox="0 0 24 24" stroke-width="1.8"><polygon points="6,7 18,5 17,16 7,19"/><circle cx="6" cy="7" r="1.5" fill="currentColor"/><circle cx="18" cy="5" r="1.5" fill="currentColor"/><circle cx="17" cy="16" r="1.5" fill="currentColor"/><circle cx="7" cy="19" r="1.5" fill="currentColor"/></svg>',
+      },
+      {
+        id: 'linear', label: 'Linear',
+        icon: '<svg viewBox="0 0 24 24" stroke-width="1.8"><rect x="4" y="4" width="16" height="16" rx="2"/><line x1="4" y1="12" x2="20" y2="12"/></svg>',
+      },
+      {
+        id: 'mirror', label: 'Mirror',
+        icon: '<svg viewBox="0 0 24 24" stroke-width="1.8"><rect x="4" y="4" width="16" height="16" rx="2"/><line x1="4" y1="9" x2="20" y2="9"/><line x1="4" y1="15" x2="20" y2="15"/></svg>',
+      },
+      {
+        id: 'ellipse', label: 'Radial',
+        icon: '<svg viewBox="0 0 24 24" stroke-width="1.8"><rect x="4" y="4" width="16" height="16" rx="2"/><circle cx="12" cy="12" r="5"/></svg>',
+      },
+      {
+        id: 'rectangle', label: 'Rectangle',
+        icon: '<svg viewBox="0 0 24 24" stroke-width="1.8"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="8" y="8" width="8" height="8" rx="1"/></svg>',
+      },
+    ];
 
     html += `
-      <div class="insp-section">
-        <h3>Mask</h3>
-        <label class="field"><span>Type</span>
-          <select id="mask-type">
-            <option value="none"${maskType === 'none' ? ' selected' : ''}>None (No mask)</option>
-            <option value="rectangle"${maskType === 'rectangle' ? ' selected' : ''}>Shape: Rectangle</option>
-            <option value="ellipse"${maskType === 'ellipse' ? ' selected' : ''}>Shape: Circle / Ellipse</option>
-            <option value="linear"${maskType === 'linear' ? ' selected' : ''}>Shape: Linear Split</option>
-            <option value="freeform"${maskType === 'freeform' ? ' selected' : ''}>Free Mask: Polygon / Freeform</option>
-          </select>
-        </label>`;
+      <div class="insp-section" id="mask-studio-section">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+          <h3 style="margin:0;">◐ Mask</h3>
+          ${maskType !== 'none' ? `<span class="chip tiny">${esc((presetCards.find((c) => c.id === maskType) || {}).label || maskType)}</span>` : ''}
+        </div>
+        <div class="mask-preset-grid">
+          ${presetCards.map((c) => `
+            <button type="button" class="mask-preset-btn ${maskType === c.id ? 'active' : ''}" data-mask-preset="${c.id}" title="${c.label} mask">
+              ${c.icon}
+              <span>${c.label}</span>
+            </button>
+          `).join('')}
+        </div>`;
+
+    if (maskType !== 'none') {
+      html += `
+        <div class="mask-action-strip">
+          <button type="button" class="mask-invert-btn ${mp.inverted ? 'active' : ''}" id="btn-mask-invert" title="Invert mask (swap inside & outside)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="3" y="4" width="7" height="16" rx="1.5"/>
+              <rect x="14" y="4" width="7" height="16" rx="1.5" fill="currentColor" opacity="0.45"/>
+            </svg>
+            <span>Invert</span>
+          </button>
+          <label class="field inline" style="flex:1;margin:0 4px;">
+            <span style="font-size:10.5px;">Feather</span>
+            <input type="range" min="0" max="100" step="1" id="mask-feather" value="${mp.feathering ?? 0}">
+            <span class="chip tiny" id="mask-feather-val">${Math.round(mp.feathering ?? 0)}px</span>
+          </label>
+        </div>`;
+    }
 
     if (maskType === 'rectangle') {
       html += `
         <div class="grid-2">
-          <label class="field"><span>X offset</span>
-            <input type="number" step="0.01" min="0" max="1" id="mask-rect-x" value="${mp.x ?? 0.2}"></label>
-          <label class="field"><span>Y offset</span>
-            <input type="number" step="0.01" min="0" max="1" id="mask-rect-y" value="${mp.y ?? 0.2}"></label>
+          <label class="field"><span>Left (X)</span>
+            <input type="number" step="0.01" min="0" max="1" id="mask-rect-x" value="${Number(mp.x ?? 0.2).toFixed(2)}"></label>
+          <label class="field"><span>Top (Y)</span>
+            <input type="number" step="0.01" min="0" max="1" id="mask-rect-y" value="${Number(mp.y ?? 0.2).toFixed(2)}"></label>
         </div>
         <div class="grid-2">
           <label class="field"><span>Width</span>
-            <input type="number" step="0.01" min="0.01" max="1" id="mask-rect-w" value="${mp.w ?? 0.6}"></label>
+            <input type="number" step="0.01" min="0.01" max="1" id="mask-rect-w" value="${Number(mp.w ?? 0.6).toFixed(2)}"></label>
           <label class="field"><span>Height</span>
-            <input type="number" step="0.01" min="0.01" max="1" id="mask-rect-h" value="${mp.h ?? 0.6}"></label>
+            <input type="number" step="0.01" min="0.01" max="1" id="mask-rect-h" value="${Number(mp.h ?? 0.6).toFixed(2)}"></label>
         </div>
-        <div class="grid-2">
-          <label class="field"><span>Roundness</span>
-            <input type="number" step="0.01" min="0" max="1" id="mask-rect-round" value="${mp.round ?? 0}"></label>
-          <label class="field"><span>Feather (px)</span>
-            <input type="number" step="1" min="0" max="100" id="mask-feather" value="${mp.feathering ?? 0}"></label>
-        </div>
-        <label class="field inline"><input type="checkbox" id="mask-inverted" ${mp.inverted ? 'checked' : ''}>
-          <span>Invert Mask (cut hole)</span></label>`;
+        <label class="field"><span>Corner Roundness (${Math.round((mp.round ?? 0) * 100)}%)</span>
+          <input type="range" step="0.02" min="0" max="1" id="mask-rect-round" value="${mp.round ?? 0}"></label>`;
     } else if (maskType === 'ellipse') {
       html += `
         <div class="grid-2">
           <label class="field"><span>Center X</span>
-            <input type="number" step="0.01" min="0" max="1" id="mask-ell-cx" value="${mp.cx ?? 0.5}"></label>
+            <input type="number" step="0.01" min="0" max="1" id="mask-ell-cx" value="${Number(mp.cx ?? 0.5).toFixed(2)}"></label>
           <label class="field"><span>Center Y</span>
-            <input type="number" step="0.01" min="0" max="1" id="mask-ell-cy" value="${mp.cy ?? 0.5}"></label>
+            <input type="number" step="0.01" min="0" max="1" id="mask-ell-cy" value="${Number(mp.cy ?? 0.5).toFixed(2)}"></label>
         </div>
         <div class="grid-2">
           <label class="field"><span>Radius X</span>
-            <input type="number" step="0.01" min="0.01" max="1" id="mask-ell-rx" value="${mp.rx ?? 0.3}"></label>
+            <input type="number" step="0.01" min="0.01" max="1" id="mask-ell-rx" value="${Number(mp.rx ?? 0.3).toFixed(2)}"></label>
           <label class="field"><span>Radius Y</span>
-            <input type="number" step="0.01" min="0.01" max="1" id="mask-ell-ry" value="${mp.ry ?? 0.3}"></label>
+            <input type="number" step="0.01" min="0.01" max="1" id="mask-ell-ry" value="${Number(mp.ry ?? 0.3).toFixed(2)}"></label>
         </div>
-        <div class="grid-2">
-          <label class="field"><span>Rotation (°)</span>
-            <input type="number" step="1" min="-180" max="180" id="mask-ell-rot" value="${mp.rotation ?? 0}"></label>
-          <label class="field"><span>Feather (px)</span>
-            <input type="number" step="1" min="0" max="100" id="mask-feather" value="${mp.feathering ?? 0}"></label>
-        </div>
-        <label class="field inline"><input type="checkbox" id="mask-inverted" ${mp.inverted ? 'checked' : ''}>
-          <span>Invert Mask (cut hole)</span></label>`;
+        <label class="field"><span>Rotation (${Math.round(mp.rotation ?? 0)}°)</span>
+          <input type="range" step="1" min="-180" max="180" id="mask-ell-rot" value="${mp.rotation ?? 0}"></label>`;
     } else if (maskType === 'linear') {
       html += `
         <div class="grid-2">
           <label class="field"><span>Center X</span>
-            <input type="number" step="0.01" min="0" max="1" id="mask-lin-x" value="${mp.x ?? 0.5}"></label>
+            <input type="number" step="0.01" min="0" max="1" id="mask-lin-x" value="${Number(mp.x ?? 0.5).toFixed(2)}"></label>
           <label class="field"><span>Center Y</span>
-            <input type="number" step="0.01" min="0" max="1" id="mask-lin-y" value="${mp.y ?? 0.5}"></label>
+            <input type="number" step="0.01" min="0" max="1" id="mask-lin-y" value="${Number(mp.y ?? 0.5).toFixed(2)}"></label>
         </div>
-        <div class="grid-2">
-          <label class="field"><span>Angle (°)</span>
-            <input type="number" step="1" min="-180" max="180" id="mask-lin-angle" value="${mp.angle ?? 0}"></label>
-          <label class="field"><span>Feather (px)</span>
-            <input type="number" step="1" min="0" max="100" id="mask-feather" value="${mp.feathering ?? 0}"></label>
-        </div>
-        <label class="field inline"><input type="checkbox" id="mask-inverted" ${mp.inverted ? 'checked' : ''}>
-          <span>Invert Mask (cut opposite side)</span></label>`;
-    } else if (maskType === 'freeform') {
-      const pts = mp.points || [];
+        <label class="field"><span>Angle (${Math.round(mp.angle ?? 0)}°)</span>
+          <input type="range" step="1" min="-180" max="180" id="mask-lin-angle" value="${mp.angle ?? 0}"></label>`;
+    } else if (maskType === 'mirror') {
       html += `
         <div class="grid-2">
-          <label class="field"><span>Feather (px)</span>
-            <input type="number" step="1" min="0" max="100" id="mask-feather" value="${mp.feathering ?? 0}"></label>
-          <label class="field inline" style="margin-top: 18px;"><input type="checkbox" id="mask-inverted" ${mp.inverted ? 'checked' : ''}>
-            <span>Invert</span></label>
+          <label class="field"><span>Center X</span>
+            <input type="number" step="0.01" min="0" max="1" id="mask-mir-cx" value="${Number(mp.cx ?? 0.5).toFixed(2)}"></label>
+          <label class="field"><span>Center Y</span>
+            <input type="number" step="0.01" min="0" max="1" id="mask-mir-cy" value="${Number(mp.cy ?? 0.5).toFixed(2)}"></label>
         </div>
-        <div class="mask-actions">
-          <button class="btn tiny ${state.drawMaskMode ? 'primary' : ''}" id="btn-mask-draw">${state.drawMaskMode ? 'Drawing Active' : 'Draw Points'}</button>
-          <button class="btn tiny" id="btn-mask-reset">Reset Points</button>
-          <button class="btn tiny danger" id="btn-mask-clear">Clear Points</button>
-        </div>
-        <p class="dim small">${state.drawMaskMode ? 'Click on preview to add points. Drag handles to move.' : 'Drag points on preview or click Draw Points to add more.'}</p>
-        <div class="mask-points-list">
-          ${pts.map((pt, idx) => `
-            <div style="display: flex; align-items: center; justify-content: space-between; padding: 2px 0;">
-              <span>#${idx + 1}: (${(pt.x !== undefined ? pt.x : pt[0]).toFixed(2)}, ${(pt.y !== undefined ? pt.y : pt[1]).toFixed(2)})</span>
-              <button class="icon-btn tiny danger" data-del-pt="${idx}" style="width: 18px; height: 18px;" title="Delete point">&times;</button>
+        <label class="field"><span>Band Width (${Math.round((mp.size ?? 0.35) * 100)}%)</span>
+          <input type="range" step="0.01" min="0.02" max="1" id="mask-mir-size" value="${mp.size ?? 0.35}"></label>
+        <label class="field"><span>Angle (${Math.round(mp.angle ?? 0)}°)</span>
+          <input type="range" step="1" min="-180" max="180" id="mask-mir-angle" value="${mp.angle ?? 0}"></label>`;
+    } else if (maskType === 'freeform') {
+      const pts = mp.points || [];
+      const activeIdx = pts.length > 0 ? Math.max(0, Math.min(pts.length - 1, state.selectedMaskPoint || 0)) : 0;
+      const activePt = pts[activeIdx] ? maskPtXY(pts[activeIdx]) : { x: 0.5, y: 0.5 };
+      const pxVal = Math.round((activePt.x - 0.5) * (projSettings.width || 1920));
+      const pyVal = Math.round((0.5 - activePt.y) * (projSettings.height || 1080));
+
+      html += `
+        ${pts.length > 0 ? `
+          <div class="mask-anchor-nav">
+            <button type="button" class="icon-btn" id="btn-anchor-prev" title="Previous anchor point">&lsaquo;</button>
+            <div class="mask-anchor-title">
+              <span class="mask-anchor-dot"></span>
+              <span id="mask-anchor-label">Anchor Point ${String.fromCharCode(65 + activeIdx)}</span>
+              <span class="dim small">(${activeIdx + 1}/${pts.length})</span>
             </div>
-          `).join('')}
+            <button type="button" class="icon-btn" id="btn-anchor-next" title="Next anchor point">&rsaquo;</button>
+          </div>
+          <div class="ruler-coord-row">
+            <span class="ruler-axis-label">X</span>
+            <div class="ruler-slider-wrap">
+              <div class="ruler-ticks"></div>
+              <div class="ruler-center-mark"></div>
+              <input type="range" class="ruler-slider" id="mask-pt-x" min="${-halfW}" max="${halfW}" step="1" value="${pxVal}">
+            </div>
+            <input type="number" class="ruler-num-input" id="mask-pt-x-num" min="${-halfW}" max="${halfW}" step="1" value="${pxVal}">
+          </div>
+          <div class="ruler-coord-row">
+            <span class="ruler-axis-label">Y</span>
+            <div class="ruler-slider-wrap">
+              <div class="ruler-ticks"></div>
+              <div class="ruler-center-mark"></div>
+              <input type="range" class="ruler-slider" id="mask-pt-y" min="${-halfH}" max="${halfH}" step="1" value="${pyVal}">
+            </div>
+            <input type="number" class="ruler-num-input" id="mask-pt-y-num" min="${-halfH}" max="${halfH}" step="1" value="${pyVal}">
+          </div>
+        ` : ''}
+        <div class="mask-actions">
+          <button type="button" class="btn tiny" id="btn-mask-add-pt" title="Insert a new anchor point on next edge">+ Add Point</button>
+          <button type="button" class="btn tiny ${state.drawMaskMode ? 'primary' : ''}" id="btn-mask-draw">${state.drawMaskMode ? 'Drawing Active' : 'Draw Points'}</button>
+          <button type="button" class="btn tiny" id="btn-mask-reset">Reset Quad</button>
+          <button type="button" class="btn tiny danger" id="btn-mask-clear">Clear</button>
+        </div>
+        <p class="dim small">${state.drawMaskMode ? 'Click anywhere on preview to plot vertices.' : 'Drag anchor points on preview or scrub X/Y rulers.'}</p>
+        <div class="mask-points-list">
+          ${pts.map((raw, idx) => {
+            const p = maskPtXY(raw);
+            const ppx = Math.round((p.x - 0.5) * (projSettings.width || 1920));
+            const ppy = Math.round((0.5 - p.y) * (projSettings.height || 1080));
+            return `
+            <div class="mask-pt-row ${idx === activeIdx ? 'active' : ''}" data-select-pt="${idx}">
+              <span><strong>${String.fromCharCode(65 + idx)}</strong> &middot; X: ${ppx}, Y: ${ppy}</span>
+              <button type="button" class="icon-btn tiny danger" data-del-pt="${idx}" style="width:18px;height:18px;" title="Delete Anchor Point ${String.fromCharCode(65 + idx)}">&times;</button>
+            </div>`;
+          }).join('')}
         </div>`;
     }
 
     if (maskType !== 'none') {
       const kfs = (currentMask && currentMask.keyframes) || [];
-      const clipTime = Math.max(0, (state.playhead - clip.start) * (clip.speed || 1));
-      const isAtKf = kfs.some((kf) => Math.abs(kf.time - clipTime) < 0.08);
+      const isAtKf = kfs.some((kf) => Math.abs(kf.time - maskClipTime) < 0.08);
 
       html += `
         <div class="keyframe-bar">
           <div style="display:flex;align-items:center;gap:6px;">
-            <span class="kf-diamond ${isAtKf ? 'active' : ''}"></span>
-            <span style="font-size:12px;font-weight:500;">Keyframes (${kfs.length})</span>
+            <span class="kf-diamond ${isAtKf ? 'active' : ''}" id="mask-kf-diamond"></span>
+            <span style="font-size:12px;font-weight:500;">Mask Keyframes (${kfs.length})</span>
           </div>
           <div class="kf-actions">
-            <button class="btn tiny" id="btn-kf-toggle" title="${isAtKf ? 'Remove keyframe at playhead' : 'Add keyframe at playhead'}">
-              ${isAtKf ? '− Remove' : '+ Add at Playhead'}
+            <button type="button" class="btn tiny ${isAtKf ? 'active' : ''}" id="btn-kf-toggle" title="${isAtKf ? 'Remove keyframe at playhead' : 'Add keyframe at playhead'}">
+              ${isAtKf ? '◆ Remove Keyframe' : '◇ Add Keyframe'}
             </button>
           </div>
         </div>`;
@@ -2031,7 +2468,7 @@ function renderInspector() {
         html += `
           <div class="keyframes-list">
             ${kfs.map((kf, i) => `
-              <span class="kf-chip ${Math.abs(kf.time - clipTime) < 0.08 ? 'active' : ''}" data-kf-time="${kf.time.toFixed(2)}" title="Jump playhead to ${kf.time.toFixed(2)}s">
+              <span class="kf-chip ${Math.abs(kf.time - maskClipTime) < 0.08 ? 'active' : ''}" data-kf-time="${kf.time.toFixed(2)}" title="Jump playhead to ${kf.time.toFixed(2)}s">
                 ${kf.time.toFixed(2)}s
                 <span data-del-kf="${i}" style="color:var(--bad);font-weight:bold;margin-left:3px;">&times;</span>
               </span>
@@ -2123,7 +2560,15 @@ function bindInspector(clip) {
   live('clip-duration', 'change', () => patch({ duration: number('clip-duration') }));
   live('clip-in', 'change', () => patch({ in_point: number('clip-in') }));
   live('clip-speed', 'change', () => patch({ speed: number('clip-speed') }));
-  live('clip-volume', 'input', () => patch({ volume: number('clip-volume') }));
+  live('clip-volume', 'input', () => {
+    const vol = number('clip-volume');
+    if (vol === null) return;
+    clip.volume = vol;
+    if (stage.audioOwner === clip.id && stage.audio) {
+      stage.audio.volume = Math.max(0, Math.min(1, vol));
+    }
+  });
+  live('clip-volume', 'change', () => patch({ volume: number('clip-volume') }));
 
   const transform = () => patch({
     transform: {
@@ -2138,7 +2583,7 @@ function bindInspector(clip) {
   live('clip-blend', 'change', () => patch({ blend_mode: $('clip-blend').value }));
 
   live('btn-tf-add-kf', 'click', () => {
-    const clipTime = Math.max(0, Math.min(clip.duration, (state.playhead - clip.start) * (clip.speed || 1)));
+    const clipTime = Math.min(clip.duration, clipTimelineOffset(clip, state.playhead));
     const kfs = (clip.transform_keyframes || []).slice();
     const existingIdx = kfs.findIndex((k) => Math.abs((k.time || 0) - clipTime) < 0.08);
     const curT = clip.transform || {};
@@ -2157,7 +2602,7 @@ function bindInspector(clip) {
   });
 
   live('btn-tf-del-kf', 'click', () => {
-    const clipTime = Math.max(0, Math.min(clip.duration, (state.playhead - clip.start) * (clip.speed || 1)));
+    const clipTime = Math.min(clip.duration, clipTimelineOffset(clip, state.playhead));
     const kfs = (clip.transform_keyframes || []).filter((k) => Math.abs((k.time || 0) - clipTime) >= 0.08);
     patch({ transform_keyframes: kfs }, 'Motion keyframe removed');
   });
@@ -2172,7 +2617,7 @@ function bindInspector(clip) {
         return;
       }
       const t = parseFloat(chip.dataset.tfKf);
-      seek(clip.start + t / (clip.speed || 1), { keepPlaying: false });
+      seek(clip.start + t, { keepPlaying: false });
     });
   });
 
@@ -2247,62 +2692,92 @@ function bindInspector(clip) {
   };
   ['lut-file', 'lut-interp'].forEach((id) => live(id, 'change', onLutParam));
 
-  const maskEffectTypes = ['rectangle_mask', 'ellipse_mask', 'freeform_mask', 'polygon_mask', 'linear_mask', 'split_mask'];
-  const updateMaskEffect = (type, params) => {
-    const effects = (clip.effects || []).filter((e) =>
-      e && !maskEffectTypes.includes(e.type)
-    );
-    if (type && type !== 'none') {
-      effects.push({ type: type.endsWith('_mask') ? type : `${type}_mask`, params, keyframes: [] });
-    }
-    patch({ effects });
+  const patchMask = (mutateFn, message = '') => {
+    const effectsCopy = JSON.parse(JSON.stringify(clip.effects || []));
+    mutateFn(effectsCopy);
+    patch({ effects: effectsCopy }, message);
   };
 
-  const getActiveMask = () => {
-    return (clip.effects || []).find((e) =>
-      e && maskEffectTypes.includes(e.type)
-    );
+  const getMaskTarget = (effectsList, clipTime) => {
+    const mask = effectsList.find((e) => e && MASK_EFFECT_TYPES.has(e.type));
+    if (!mask) return { mask: null, target: null };
+    return { mask, target: resolveEditableMaskTarget(mask, clipTime) };
   };
 
-  live('mask-type', 'change', () => {
-    const val = $('mask-type').value;
-    if (val === 'none') {
+  const setMaskPreset = (type, params) => {
+    state.selectedMaskPoint = 0;
+    patchMask((effects) => {
+      for (let i = effects.length - 1; i >= 0; i--) {
+        if (effects[i] && MASK_EFFECT_TYPES.has(effects[i].type)) effects.splice(i, 1);
+      }
+      if (type && type !== 'none') {
+        effects.push({ type: type.endsWith('_mask') ? type : `${type}_mask`, params, keyframes: [] });
+      }
+    });
+  };
+
+  const DEFAULT_CUSTOM_POINTS = [
+    { x: 0.25, y: 0.25 }, { x: 0.75, y: 0.25 },
+    { x: 0.75, y: 0.75 }, { x: 0.25, y: 0.75 },
+  ];
+
+  document.querySelectorAll('[data-mask-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const val = btn.dataset.maskPreset;
       state.drawMaskMode = false;
-      updateMaskEffect(null);
-    } else if (val === 'rectangle') {
-      state.drawMaskMode = false;
-      updateMaskEffect('rectangle_mask', {
-        x: 0.2, y: 0.2, w: 0.6, h: 0.6, round: 0.0, feathering: 0.0, inverted: false,
-      });
-    } else if (val === 'ellipse') {
-      state.drawMaskMode = false;
-      updateMaskEffect('ellipse_mask', {
-        cx: 0.5, cy: 0.5, rx: 0.3, ry: 0.3, rotation: 0.0, feathering: 0.0, inverted: false,
-      });
-    } else if (val === 'linear') {
-      state.drawMaskMode = false;
-      updateMaskEffect('linear_mask', {
-        x: 0.5, y: 0.5, angle: 0.0, feathering: 0.0, inverted: false,
-      });
-    } else if (val === 'freeform') {
-      updateMaskEffect('freeform_mask', {
-        points: [
-          { x: 0.3, y: 0.2 }, { x: 0.7, y: 0.2 }, { x: 0.8, y: 0.7 },
-          { x: 0.5, y: 0.85 }, { x: 0.2, y: 0.7 },
-        ],
-        feathering: 0.0, inverted: false,
-      });
-    }
+      if (val === 'none') {
+        setMaskPreset(null);
+      } else if (val === 'freeform') {
+        setMaskPreset('freeform_mask', {
+          points: DEFAULT_CUSTOM_POINTS.map((p) => ({ ...p })),
+          feathering: 0.0, inverted: false,
+        });
+      } else if (val === 'linear') {
+        setMaskPreset('linear_mask', {
+          x: 0.5, y: 0.5, angle: 0.0, feathering: 0.0, inverted: false,
+        });
+      } else if (val === 'mirror') {
+        setMaskPreset('mirror_mask', {
+          cx: 0.5, cy: 0.5, size: 0.35, angle: 0.0, feathering: 0.0, inverted: false,
+        });
+      } else if (val === 'ellipse') {
+        setMaskPreset('ellipse_mask', {
+          cx: 0.5, cy: 0.5, rx: 0.3, ry: 0.3, rotation: 0.0, feathering: 0.0, inverted: false,
+        });
+      } else if (val === 'rectangle') {
+        setMaskPreset('rectangle_mask', {
+          x: 0.2, y: 0.2, w: 0.6, h: 0.6, round: 0.0, feathering: 0.0, inverted: false,
+        });
+      }
+    });
   });
 
-  const onMaskParamChange = () => {
-    const mask = getActiveMask();
-    if (!mask) return;
-    const clipTime = Math.max(0, (state.playhead - clip.start) * (clip.speed || 1));
-    const kfs = mask.keyframes || [];
-    let target = mask.params = mask.params || {};
-    const activeKf = kfs.find((kf) => Math.abs(kf.time - clipTime) < 0.08);
-    if (activeKf) target = activeKf.params = activeKf.params || {};
+  live('btn-mask-invert', 'click', () => {
+    const clipTime = clipTimelineOffset(clip, state.playhead);
+    patchMask((effects) => {
+      const { mask } = getMaskTarget(effects, clipTime);
+      if (!mask) return;
+      mask.params = mask.params || {};
+      const nextInv = !getEffectiveMaskParams(mask, clipTime).inverted;
+      mask.params.inverted = nextInv;
+      (mask.keyframes || []).forEach((kf) => {
+        if (kf && kf.params) kf.params.inverted = nextInv;
+      });
+    });
+  });
+
+  let preInputMaskSnapshot = null;
+  const applyMaskLiveFromUI = (commit = false) => {
+    const clipTime = clipTimelineOffset(clip, state.playhead);
+    if (!preInputMaskSnapshot) {
+      preInputMaskSnapshot = JSON.parse(JSON.stringify(state.data));
+    }
+    const { mask, target } = getMaskTarget(clip.effects || [], clipTime);
+    if (!mask || !target) return;
+
+    const projSettings = (state.data && state.data.timeline && state.data.timeline.settings) || { width: 1920, height: 1080 };
+    const W = projSettings.width || 1920;
+    const H = projSettings.height || 1080;
 
     if (mask.type === 'rectangle_mask') {
       if ($('mask-rect-x')) target.x = number('mask-rect-x');
@@ -2320,90 +2795,203 @@ function bindInspector(clip) {
       if ($('mask-lin-x')) target.x = number('mask-lin-x');
       if ($('mask-lin-y')) target.y = number('mask-lin-y');
       if ($('mask-lin-angle')) target.angle = number('mask-lin-angle');
+    } else if (mask.type === 'mirror_mask') {
+      if ($('mask-mir-cx')) target.cx = number('mask-mir-cx');
+      if ($('mask-mir-cy')) target.cy = number('mask-mir-cy');
+      if ($('mask-mir-size')) target.size = number('mask-mir-size');
+      if ($('mask-mir-angle')) target.angle = number('mask-mir-angle');
+    } else if (mask.type === 'freeform_mask' || mask.type === 'polygon_mask') {
+      const pts = target.points = target.points || [];
+      const idx = Math.max(0, Math.min(pts.length - 1, state.selectedMaskPoint || 0));
+      if (pts[idx] && $('mask-pt-x') && $('mask-pt-y')) {
+        const xPx = number('mask-pt-x');
+        const yPx = number('mask-pt-y');
+        pts[idx] = {
+          x: Math.max(0, Math.min(1, Math.round((0.5 + xPx / W) * 1000) / 1000)),
+          y: Math.max(0, Math.min(1, Math.round((0.5 - yPx / H) * 1000) / 1000)),
+        };
+        if ($('mask-pt-x-num')) $('mask-pt-x-num').value = Math.round(xPx);
+        if ($('mask-pt-y-num')) $('mask-pt-y-num').value = Math.round(yPx);
+      }
     }
-    if ($('mask-feather')) target.feathering = number('mask-feather');
-    if ($('mask-inverted')) target.inverted = $('mask-inverted').checked;
-    patch({ effects: clip.effects });
+
+    if ($('mask-feather')) {
+      const fVal = number('mask-feather');
+      mask.params.feathering = fVal;
+      target.feathering = fVal;
+      if ($('mask-feather-val')) $('mask-feather-val').textContent = `${Math.round(fVal)}px`;
+    }
+
+    const layer = stage.layers.get(clip.id);
+    if (layer) applyMask(layer, clip, clipTime);
+    updateMaskOverlay(clipTime);
+
+    if (commit) {
+      const snapToSave = preInputMaskSnapshot;
+      preInputMaskSnapshot = null;
+      api(`/api/clip/${clip.id}`, { method: 'POST', body: { effects: clip.effects } })
+        .then((result) => {
+          if (snapToSave) pushUndo(snapToSave);
+          applyState(result.state, { skipHistory: !snapToSave });
+        })
+        .catch((error) => toast(error.message, 'bad'));
+    }
   };
 
-  ['mask-rect-x', 'mask-rect-y', 'mask-rect-w', 'mask-rect-h', 'mask-rect-round',
-   'mask-ell-cx', 'mask-ell-cy', 'mask-ell-rx', 'mask-ell-ry', 'mask-ell-rot',
-   'mask-lin-x', 'mask-lin-y', 'mask-lin-angle',
-   'mask-feather'].forEach((id) => live(id, 'change', onMaskParamChange));
-  live('mask-inverted', 'change', onMaskParamChange);
+  ['mask-feather', 'mask-rect-round', 'mask-ell-rot', 'mask-lin-angle',
+   'mask-mir-size', 'mask-mir-angle', 'mask-pt-x', 'mask-pt-y'].forEach((id) => {
+    live(id, 'input', () => applyMaskLiveFromUI(false));
+    live(id, 'change', () => applyMaskLiveFromUI(true));
+  });
+
+  ['mask-rect-x', 'mask-rect-y', 'mask-rect-w', 'mask-rect-h',
+   'mask-ell-cx', 'mask-ell-cy', 'mask-ell-rx', 'mask-ell-ry',
+   'mask-lin-x', 'mask-lin-y', 'mask-mir-cx', 'mask-mir-cy'].forEach((id) => {
+    live(id, 'change', () => applyMaskLiveFromUI(true));
+  });
+
+  live('mask-pt-x-num', 'change', () => {
+    if ($('mask-pt-x')) $('mask-pt-x').value = $('mask-pt-x-num').value;
+    applyMaskLiveFromUI(true);
+  });
+  live('mask-pt-y-num', 'change', () => {
+    if ($('mask-pt-y')) $('mask-pt-y').value = $('mask-pt-y-num').value;
+    applyMaskLiveFromUI(true);
+  });
+
+  const cycleAnchorPoint = (delta) => {
+    const mask = findClipMask(clip);
+    const clipTime = clipTimelineOffset(clip, state.playhead);
+    const pts = (mask && getEffectiveMaskParams(mask, clipTime).points) || [];
+    if (!pts.length) return;
+    state.selectedMaskPoint = ((state.selectedMaskPoint || 0) + delta + pts.length) % pts.length;
+    renderInspector();
+    updateMaskOverlay(clipTime);
+  };
+  live('btn-anchor-prev', 'click', () => cycleAnchorPoint(-1));
+  live('btn-anchor-next', 'click', () => cycleAnchorPoint(1));
+
+  document.querySelectorAll('[data-select-pt]').forEach((row) => {
+    row.addEventListener('click', (e) => {
+      if (e.target.closest('[data-del-pt]')) return;
+      state.selectedMaskPoint = parseInt(row.dataset.selectPt, 10) || 0;
+      const clipTime = clipTimelineOffset(clip, state.playhead);
+      renderInspector();
+      updateMaskOverlay(clipTime);
+    });
+  });
 
   live('btn-kf-toggle', 'click', () => {
-    const mask = getActiveMask();
-    if (!mask) return;
-    mask.keyframes = mask.keyframes || [];
-    const clipTime = Math.max(0, (state.playhead - clip.start) * (clip.speed || 1));
-    const kfIdx = mask.keyframes.findIndex((kf) => Math.abs(kf.time - clipTime) < 0.08);
-    if (kfIdx >= 0) {
-      mask.keyframes.splice(kfIdx, 1);
-      toast(`removed keyframe at ${clipTime.toFixed(2)}s`);
-    } else {
-      const effParams = getEffectiveMaskParams(mask, clipTime);
-      mask.keyframes.push({
-        time: Math.round(clipTime * 100) / 100,
-        params: JSON.parse(JSON.stringify(effParams)),
-      });
-      mask.keyframes.sort((a, b) => a.time - b.time);
-      toast(`added keyframe at ${clipTime.toFixed(2)}s`, 'good');
-    }
-    patch({ effects: clip.effects });
+    const clipTime = clipTimelineOffset(clip, state.playhead);
+    let removed = false;
+    patchMask((effects) => {
+      const mask = effects.find((e) => e && MASK_EFFECT_TYPES.has(e.type));
+      if (!mask) return;
+      mask.keyframes = mask.keyframes || [];
+      const kfIdx = mask.keyframes.findIndex((kf) => Math.abs(kf.time - clipTime) < 0.08);
+      if (kfIdx >= 0) {
+        mask.keyframes.splice(kfIdx, 1);
+        removed = true;
+      } else {
+        const effParams = getEffectiveMaskParams(mask, clipTime);
+        mask.keyframes.push({
+          time: Math.round(clipTime * 100) / 100,
+          params: JSON.parse(JSON.stringify(effParams)),
+        });
+        mask.keyframes.sort((a, b) => a.time - b.time);
+      }
+    }, removed ? `Removed keyframe at ${clipTime.toFixed(2)}s` : `Added keyframe at ${clipTime.toFixed(2)}s`);
   });
 
   document.querySelectorAll('[data-kf-time]').forEach((el) => {
     el.addEventListener('click', (e) => {
       if (e.target.dataset.delKf !== undefined) return;
       const t = parseFloat(el.dataset.kfTime);
-      seek(clip.start + t / (clip.speed || 1), { keepPlaying: false });
+      seek(clip.start + t, { keepPlaying: false });
     });
   });
 
   document.querySelectorAll('[data-del-kf]').forEach((btn) => {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
-      const mask = getActiveMask();
-      if (!mask || !mask.keyframes) return;
       const idx = parseInt(btn.dataset.delKf, 10);
-      mask.keyframes.splice(idx, 1);
-      patch({ effects: clip.effects });
+      patchMask((effects) => {
+        const mask = effects.find((m) => m && MASK_EFFECT_TYPES.has(m.type));
+        if (mask && mask.keyframes) mask.keyframes.splice(idx, 1);
+      });
     });
+  });
+
+  live('btn-mask-add-pt', 'click', () => {
+    const clipTime = clipTimelineOffset(clip, state.playhead);
+    patchMask((effects) => {
+      const mask = effects.find((e) => e && MASK_EFFECT_TYPES.has(e.type));
+      if (!mask) return;
+      const insertMidpoint = (pts) => {
+        if (!Array.isArray(pts) || pts.length === 0) return [{ x: 0.5, y: 0.5 }];
+        const idx = Math.max(0, Math.min(pts.length - 1, state.selectedMaskPoint || 0));
+        const a = maskPtXY(pts[idx]);
+        const b = maskPtXY(pts[(idx + 1) % pts.length]);
+        const mid = {
+          x: Math.round(((a.x + b.x) / 2) * 1000) / 1000,
+          y: Math.round(((a.y + b.y) / 2) * 1000) / 1000,
+        };
+        pts.splice(idx + 1, 0, mid);
+        return pts;
+      };
+      mask.params = mask.params || {};
+      mask.params.points = insertMidpoint(mask.params.points || []);
+      (mask.keyframes || []).forEach((kf) => {
+        if (kf && kf.params && Array.isArray(kf.params.points)) {
+          kf.params.points = insertMidpoint(kf.params.points);
+        }
+      });
+      state.selectedMaskPoint = Math.min((mask.params.points.length - 1), (state.selectedMaskPoint || 0) + 1);
+    }, `Added Anchor Point`);
   });
 
   live('btn-mask-draw', 'click', () => {
     state.drawMaskMode = !state.drawMaskMode;
+    const clipTime = clipTimelineOffset(clip, state.playhead);
     renderInspector();
-    updateMaskOverlay();
+    updateMaskOverlay(clipTime);
   });
 
   live('btn-mask-reset', 'click', () => {
-    const mask = getActiveMask();
-    if (!mask) return;
-    mask.params = mask.params || {};
-    mask.params.points = [
-      { x: 0.3, y: 0.2 }, { x: 0.7, y: 0.2 }, { x: 0.8, y: 0.7 },
-      { x: 0.5, y: 0.85 }, { x: 0.2, y: 0.7 },
-    ];
-    patch({ effects: clip.effects });
+    state.selectedMaskPoint = 0;
+    patchMask((effects) => {
+      const mask = effects.find((e) => e && MASK_EFFECT_TYPES.has(e.type));
+      if (!mask) return;
+      mask.params = mask.params || {};
+      mask.params.points = DEFAULT_CUSTOM_POINTS.map((p) => ({ ...p }));
+    }, 'Mask reset to quad');
   });
 
   live('btn-mask-clear', 'click', () => {
-    const mask = getActiveMask();
-    if (!mask) return;
-    mask.params = mask.params || {};
-    mask.params.points = [];
-    patch({ effects: clip.effects });
+    state.selectedMaskPoint = 0;
+    patchMask((effects) => {
+      const mask = effects.find((e) => e && MASK_EFFECT_TYPES.has(e.type));
+      if (!mask) return;
+      mask.params = mask.params || {};
+      mask.params.points = [];
+    });
   });
 
   document.querySelectorAll('[data-del-pt]').forEach((btn) => {
     btn.addEventListener('click', (e) => {
-      const idx = parseInt(e.target.dataset.delPt, 10);
-      const mask = getActiveMask();
-      if (!mask || !mask.params || !mask.params.points) return;
-      mask.params.points.splice(idx, 1);
-      patch({ effects: clip.effects });
+      e.stopPropagation();
+      const idx = parseInt(btn.dataset.delPt, 10);
+      patchMask((effects) => {
+        const mask = effects.find((m) => m && MASK_EFFECT_TYPES.has(m.type));
+        if (!mask || !mask.params || !Array.isArray(mask.params.points)) return;
+        mask.params.points.splice(idx, 1);
+        (mask.keyframes || []).forEach((kf) => {
+          if (kf && kf.params && Array.isArray(kf.params.points) && kf.params.points.length > idx) {
+            kf.params.points.splice(idx, 1);
+          }
+        });
+        state.selectedMaskPoint = Math.max(0, Math.min(mask.params.points.length - 1, state.selectedMaskPoint || 0));
+      });
     });
   });
 
@@ -2504,7 +3092,11 @@ async function openExport() {
   const card = $('render-done-card');
   if (card) card.classList.add('hidden');
   const status = $('render-status');
-  if (status && !state.renderJob) status.classList.add('hidden');
+  if (status && !state.renderJob) {
+    status.classList.add('hidden');
+    if ($('render-bar')) $('render-bar').style.width = '0%';
+    if ($('render-error')) $('render-error').classList.add('hidden');
+  }
 
   if (!state.data || !state.data.presets || !state.data.presets.length) {
     try {
@@ -2547,6 +3139,10 @@ function describePreset() {
 }
 
 async function startRender() {
+  if (state.pollTimer) {
+    clearTimeout(state.pollTimer);
+    state.pollTimer = null;
+  }
   const preset = $('export-preset').value;
   const body = {
     preset,
@@ -2562,6 +3158,7 @@ async function startRender() {
     state.renderJob = job.id;
     $('render-status').classList.remove('hidden');
     $('render-error').classList.add('hidden');
+    $('render-bar').style.width = '0%';
     $('export-start').disabled = true;
     toast('render started', 'good');
     pollRender();
@@ -2691,6 +3288,39 @@ function bind() {
 
   if ($('btn-add-marker')) {
     $('btn-add-marker').addEventListener('click', addMarkerAtPlayhead);
+  }
+
+  if ($('btn-mask-quick')) {
+    $('btn-mask-quick').addEventListener('click', () => {
+      let target = state.selected ? clipById(state.selected) : null;
+      if (!target || target.track.kind !== 'video') {
+        const active = activeVideoClips(state.playhead);
+        if (active.length > 0) {
+          target = clipById(active[active.length - 1].id);
+        }
+      }
+      if (!target || target.track.kind !== 'video') {
+        toast('Select a video or image clip on a video track first');
+        return;
+      }
+      const c = target.clip;
+      if (state.selected !== c.id) {
+        state.selected = c.id;
+        state.selectedClips = new Set([c.id]);
+        renderTimeline();
+        renderInspector();
+      }
+      if (state.playhead < c.start || state.playhead >= c.start + c.duration) {
+        seek(c.start + Math.min(0.1, c.duration * 0.5), { keepPlaying: false });
+      }
+      const sec = $('mask-studio-section');
+      if (sec) {
+        sec.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        sec.classList.remove('mask-flash');
+        void sec.offsetWidth;
+        sec.classList.add('mask-flash');
+      }
+    });
   }
 
   initSubtitleImport();
@@ -2896,6 +3526,7 @@ function bind() {
         height: parseInt($('set-height').value, 10),
         fps: parseFloat($('set-fps').value),
         sample_rate: parseInt($('set-rate').value, 10),
+        description: $('set-description').value,
       },
     }).then((snapshot) => {
       applyState(snapshot);
@@ -2908,6 +3539,11 @@ function bind() {
   document.addEventListener('keydown', (event) => {
     if (event.target.matches('input, textarea, select')) return;
     if ((event.ctrlKey || event.metaKey) && !event.altKey) {
+      if (event.key.toLowerCase() === 's') {
+        event.preventDefault();
+        $('btn-save').click();
+        return;
+      }
       if (event.key.toLowerCase() === 'z' && !event.shiftKey) {
         event.preventDefault();
         undo();
@@ -2920,6 +3556,15 @@ function bind() {
       }
     }
     if (event.code === 'Space') { event.preventDefault(); setPlaying(!state.playing); }
+    if (event.key === 'Escape') {
+      if (state.drawMaskMode) {
+        state.drawMaskMode = false;
+        renderInspector();
+        updateMaskOverlay();
+      } else {
+        select(null);
+      }
+    }
     if (event.key === 'ArrowRight') seek(state.playhead + (event.shiftKey ? 1 : 1 / 30), { keepPlaying: false });
     if (event.key === 'ArrowLeft') seek(state.playhead - (event.shiftKey ? 1 : 1 / 30), { keepPlaying: false });
     if (event.key === 'Home') seek(0, { keepPlaying: false });
@@ -2940,9 +3585,17 @@ function bind() {
       event.preventDefault();
       addMarkerAtPlayhead();
     }
-    if (event.key === 's' && !event.metaKey && !event.ctrlKey && state.selected) {
+    if ((event.key === 's' || event.key === 'S') && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      if ($('btn-snap')) {
+        event.preventDefault();
+        $('btn-snap').click();
+      }
+    }
+    if ((event.key === 'c' || event.key === 'C') && !event.metaKey && !event.ctrlKey && !event.altKey && state.selected) {
+      event.preventDefault();
       api(`/api/clip/${state.selected}/split`, { method: 'POST', body: { at: state.playhead } })
-        .then((result) => applyState(result.state)).catch(() => {});
+        .then((result) => applyState(result.state))
+        .catch((err) => toast(err.message, 'bad'));
     }
   });
 

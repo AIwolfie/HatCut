@@ -16,6 +16,7 @@ With ``speed == 1.0`` they advance together. At ``speed == 2.0`` a clip covering
 
 from __future__ import annotations
 
+import copy
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -184,11 +185,11 @@ class Clip:
         if self.name:
             data["name"] = self.name
         if self.effects:
-            data["effects"] = self.effects
+            data["effects"] = copy.deepcopy(self.effects)
         if self.transform != Transform():
             data["transform"] = self.transform.to_dict()
         if self.transition:
-            data["transition"] = self.transition
+            data["transition"] = copy.deepcopy(self.transition)
         if self.text:
             data["text"] = self.text.to_dict()
         if self.link_id:
@@ -196,7 +197,7 @@ class Clip:
         if self.blend_mode and self.blend_mode != "normal":
             data["blend_mode"] = self.blend_mode
         if self.transform_keyframes:
-            data["transform_keyframes"] = self.transform_keyframes
+            data["transform_keyframes"] = copy.deepcopy(self.transform_keyframes)
         return data
 
     @classmethod
@@ -216,13 +217,13 @@ class Clip:
             volume=float(data.get("volume", 1.0)),
             name=data.get("name", ""),
             enabled=bool(data.get("enabled", True)),
-            effects=list(data.get("effects") or []),
+            effects=copy.deepcopy(list(data.get("effects") or [])),
             transform=Transform.from_dict(data.get("transform")),
-            transition=data.get("transition"),
+            transition=copy.deepcopy(data.get("transition")),
             text=TextStyle.from_dict(data["text"]) if data.get("text") else None,
             link_id=data.get("link_id", ""),
             blend_mode=data.get("blend_mode", "normal"),
-            transform_keyframes=list(data.get("transform_keyframes") or []),
+            transform_keyframes=copy.deepcopy(list(data.get("transform_keyframes") or [])),
         )
 
 
@@ -454,6 +455,8 @@ class Timeline:
 
     def remove_clip(self, clip_id: str) -> Clip:
         track, clip = self.require_clip(clip_id)
+        if track.locked:
+            raise TimelineError(f"track {track.name!r} is locked")
         track.clips.remove(clip)
         return clip
 
@@ -489,7 +492,9 @@ class Timeline:
                   duration: float | None = None,
                   max_source: float | None = None) -> Clip:
         """Adjust the source in-point and/or the timeline length."""
-        _, clip = self.require_clip(clip_id)
+        track, clip = self.require_clip(clip_id)
+        if track.locked:
+            raise TimelineError(f"track {track.name!r} is locked")
 
         new_in = clip.in_point if in_point is None else max(0.0, in_point)
         new_duration = clip.duration if duration is None else duration
@@ -515,9 +520,82 @@ class Timeline:
         clip.duration = _round(new_duration)
         return clip
 
+    @staticmethod
+    def _lerp_param_dict(p0: dict, p1: dict, alpha: float) -> dict:
+        out: dict = {}
+        keys = set(p0.keys()) | set(p1.keys())
+        for k in keys:
+            v0, v1 = p0.get(k), p1.get(k)
+            if k == "points" and isinstance(v0, list) and isinstance(v1, list):
+                pts = []
+                for pt0, pt1 in zip(v0, v1):
+                    if isinstance(pt0, dict) and isinstance(pt1, dict):
+                        pts.append({
+                            "x": round(float(pt0.get("x", 0.5)) + (float(pt1.get("x", 0.5)) - float(pt0.get("x", 0.5))) * alpha, 4),
+                            "y": round(float(pt0.get("y", 0.5)) + (float(pt1.get("y", 0.5)) - float(pt0.get("y", 0.5))) * alpha, 4),
+                        })
+                out[k] = pts
+            elif isinstance(v0, (int, float)) and not isinstance(v0, bool) and isinstance(v1, (int, float)) and not isinstance(v1, bool):
+                out[k] = round(float(v0) + (float(v1) - float(v0)) * alpha, 4)
+            else:
+                out[k] = v0 if alpha < 0.5 else v1
+        return out
+
+    @classmethod
+    def _split_keyframes(cls, kfs: list[dict], offset: float, *,
+                         nested_params: bool = False) -> tuple[list[dict], list[dict]]:
+        """Partition keyframes at timeline offset, interpolating a boundary sample."""
+        ordered = sorted(
+            (copy.deepcopy(k) for k in kfs if isinstance(k, dict) and "time" in k),
+            key=lambda k: float(k["time"]),
+        )
+        if not ordered:
+            return [], []
+
+        left = [copy.deepcopy(k) for k in ordered if float(k["time"]) <= offset + 1e-6]
+        right = []
+        for k in ordered:
+            t = float(k["time"])
+            if t >= offset - 1e-6:
+                item = copy.deepcopy(k)
+                item["time"] = _round(max(0.0, t - offset))
+                right.append(item)
+
+        has_before = any(float(k["time"]) < offset - 1e-6 for k in ordered)
+        has_after = any(float(k["time"]) > offset + 1e-6 for k in ordered)
+        at_cut = any(abs(float(k["time"]) - offset) <= 1e-6 for k in ordered)
+
+        if has_before and has_after and not at_cut:
+            prev_kf = max((k for k in ordered if float(k["time"]) < offset), key=lambda k: float(k["time"]))
+            next_kf = min((k for k in ordered if float(k["time"]) > offset), key=lambda k: float(k["time"]))
+            dt = max(1e-6, float(next_kf["time"]) - float(prev_kf["time"]))
+            alpha = max(0.0, min(1.0, (offset - float(prev_kf["time"])) / dt))
+            if nested_params:
+                mid_params = cls._lerp_param_dict(prev_kf.get("params") or {}, next_kf.get("params") or {}, alpha)
+                left.append({"time": _round(offset), "params": dict(mid_params)})
+                right.insert(0, {"time": 0.0, "params": dict(mid_params)})
+            else:
+                mid_kf = {"time": _round(offset)}
+                for k in ("scale", "x", "y", "rotate", "opacity"):
+                    if k in prev_kf or k in next_kf:
+                        v0 = float(prev_kf.get(k, 1.0 if k in ("scale", "opacity") else 0.0))
+                        v1 = float(next_kf.get(k, 1.0 if k in ("scale", "opacity") else 0.0))
+                        mid_kf[k] = round(v0 + (v1 - v0) * alpha, 4)
+                left.append(mid_kf)
+                right.insert(0, {**mid_kf, "time": 0.0})
+        elif has_before and not right:
+            # Carry the held end state onto the right half so properties don't snap back
+            held = dict(left[-1])
+            held["time"] = 0.0
+            right.append(held)
+
+        return left, right
+
     def split_clip(self, clip_id: str, at: float) -> tuple[Clip, Clip]:
         """Split a clip at a timeline time into two clips."""
         track, clip = self.require_clip(clip_id)
+        if track.locked:
+            raise TimelineError(f"track {track.name!r} is locked")
         if not (clip.start + MIN_CLIP_DURATION <= at
                 <= clip.end - MIN_CLIP_DURATION):
             raise TimelineError(
@@ -544,6 +622,17 @@ class Timeline:
         # The incoming transition belongs to the left half; the right half
         # starts mid-shot and should not cross-fade with anything but itself.
         right.transition = None
+
+        if left.transform_keyframes:
+            l_kfs, r_kfs = self._split_keyframes(left.transform_keyframes, offset, nested_params=False)
+            left.transform_keyframes = l_kfs
+            right.transform_keyframes = r_kfs
+
+        for eff_l, eff_r in zip(left.effects, right.effects):
+            if isinstance(eff_l, dict) and isinstance(eff_r, dict) and isinstance(eff_l.get("keyframes"), list):
+                lk, rk = self._split_keyframes(eff_l["keyframes"], offset, nested_params=True)
+                eff_l["keyframes"] = lk
+                eff_r["keyframes"] = rk
 
         track.clips.append(right)
         return left, right
@@ -608,6 +697,8 @@ class Timeline:
     def ripple_delete(self, clip_id: str, gap: float = 0.0) -> None:
         """Delete a clip and pull everything after it back to close the hole."""
         track, clip = self.require_clip(clip_id)
+        if track.locked:
+            raise TimelineError(f"track {track.name!r} is locked")
         removed_end = clip.end
         track.clips.remove(clip)
         for later in track.sorted_clips():

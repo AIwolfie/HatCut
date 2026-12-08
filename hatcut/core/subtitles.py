@@ -58,7 +58,7 @@ def parse_subtitles(content: str) -> list[dict]:
     
     # Regex matching: 00:00:01,000 --> 00:00:04,000 or 00:01.000 --> 00:04.000
     time_pattern = re.compile(
-        r"((?:\d{1,2}:)?\d{2}:\d{2}[,\.]\d{3})\s*-->\s*((?:\d{1,2}:)?\d{2}:\d{2}[,\.]\d{3})"
+        r"((?:\d{1,2}:)?\d{1,2}:\d{2}[,\.]\d{1,3})\s*-->\s*((?:\d{1,2}:)?\d{1,2}:\d{2}[,\.]\d{1,3})"
     )
 
     i = 0
@@ -106,9 +106,20 @@ def parse_subtitles(content: str) -> list[dict]:
 
 
 def cues_to_clips(cues: list[dict], *, font_size: int = 48, y: str = "h-th-60") -> list[Clip]:
-    """Convert parsed cues to Hatcut Clip instances with TextStyle."""
-    clips = []
-    for cue in cues:
+    """Convert parsed cues to non-overlapping Hatcut Clip instances with TextStyle."""
+    sorted_cues = sorted(cues, key=lambda c: float(c.get("start", 0.0)))
+    clips: list[Clip] = []
+    for cue in sorted_cues:
+        start = max(0.0, float(cue["start"]))
+        duration = max(0.05, float(cue["duration"]))
+        if clips:
+            prev = clips[-1]
+            if prev.start + prev.duration > start:
+                trimmed = round(start - prev.start, 4)
+                if trimmed >= 0.05:
+                    prev.duration = trimmed
+                else:
+                    start = round(prev.start + prev.duration, 4)
         style = TextStyle(
             content=cue["text"],
             font_size=font_size,
@@ -121,8 +132,8 @@ def cues_to_clips(cues: list[dict], *, font_size: int = 48, y: str = "h-th-60") 
         )
         clip = Clip(
             id=new_id("sub"),
-            start=cue["start"],
-            duration=cue["duration"],
+            start=round(start, 4),
+            duration=round(duration, 4),
             name=f"Sub: {cue['text'][:20]}",
             text=style,
         )

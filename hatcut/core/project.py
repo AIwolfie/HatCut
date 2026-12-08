@@ -152,13 +152,21 @@ class Project:
 
         if with_audio and info.has_audio:
             audio_start = video_clip.start if video_clip else (
-                start if start is not None else 0.0)
+                start if start is not None else -1.0)
+            audio_track_id = None
+            if track_id:
+                try:
+                    if self.timeline.track(track_id).kind == "audio":
+                        audio_track_id = track_id
+                except HatcutError:
+                    pass
             audio_clip = Clip(
                 source=source, start=audio_start, duration=duration,
                 in_point=in_point, speed=speed, name=info.path.name,
                 link_id=link_id,
             )
-            self.timeline.add_clip(audio_clip, track_kind="audio")
+            self.timeline.add_clip(audio_clip, track_id=audio_track_id,
+                                   track_kind="audio")
 
         return video_clip, audio_clip
 

@@ -199,3 +199,90 @@ class TestRealRender:
         job = pipeline.build_job(project.timeline, "preview", output=out, prefer_hardware=False)
         pipeline.render(job)
         assert out.exists() and out.stat().st_size > 0
+
+    def test_late_in_point_beyond_half_duration_renders_cleanly(self, tmp_path: Path, project: Project, wide):
+        # wide.mp4 is 2.0s long; in_point=1.3 previously double-trimmed past EOF and failed
+        project.path = tmp_path / "p_inpoint.hatcut"
+        project.add_media(wide, start=0.0, in_point=1.3, duration=0.6)
+        out = tmp_path / "late_in.mp4"
+        pipeline.render(pipeline.build_job(project.timeline, "preview", output=out, prefer_hardware=False))
+        info = probe(out)
+        assert info.has_video and info.has_audio
+        assert info.duration == pytest.approx(0.6, abs=0.25)
+
+    def test_gif_and_audio_only_presets_render_on_av_timeline(self, tmp_path: Path, project: Project, wide):
+        project.path = tmp_path / "p_presets.hatcut"
+        project.add_media(wide, start=0.0, duration=1.0)
+
+        gif_out = tmp_path / "out.gif"
+        pipeline.render(pipeline.build_job(project.timeline, "gif", output=gif_out, prefer_hardware=False))
+        assert gif_out.exists() and gif_out.stat().st_size > 0
+
+        m4a_out = tmp_path / "out.m4a"
+        pipeline.render(pipeline.build_job(project.timeline, "audio-m4a", output=m4a_out, prefer_hardware=False))
+        assert m4a_out.exists() and m4a_out.stat().st_size > 0
+        m4a_info = probe(m4a_out)
+        assert m4a_info.has_audio and not m4a_info.has_video
+
+        mp3_out = tmp_path / "out.mp3"
+        pipeline.render(pipeline.build_job(project.timeline, "audio-mp3", output=mp3_out, prefer_hardware=False))
+        assert mp3_out.exists() and mp3_out.stat().st_size > 0
+
+    def test_track_blend_mode_respects_gaps_and_clip_blend_renders(self, tmp_path: Path, project: Project):
+        import subprocess
+        from hatcut.core.timeline import Clip
+
+        ff = ffmpeg.ffmpeg_path()
+        blue = tmp_path / "blue.mp4"
+        red = tmp_path / "red.mp4"
+        subprocess.run([ff, "-y", "-f", "lavfi", "-i", "color=c=blue:s=320x240:d=2", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(blue)], check=True, capture_output=True)
+        subprocess.run([ff, "-y", "-f", "lavfi", "-i", "color=c=red:s=320x240:d=0.8", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(red)], check=True, capture_output=True)
+
+        tl = project.timeline
+        tl.width, tl.height = 320, 240
+        v1 = tl.ensure_track("video")
+        v1.clips.append(Clip(source=str(blue), start=0.0, duration=2.0))
+        v2 = tl.add_track("video", "V2")
+        v2.blend_mode = "screen"
+        v2.clips.append(Clip(source=str(red), start=0.6, duration=0.8))
+
+        out = tmp_path / "blended.mp4"
+        pipeline.render(pipeline.build_job(tl, "web-720p", output=out, width=320, height=240, prefer_hardware=False))
+
+        # Before clip (t=0.2) and after clip (t=1.7), gap on V2 must leave V1 blue intact (~[0,0,255])
+        for t_sec in (0.2, 1.7):
+            raw = subprocess.run([ff, "-ss", str(t_sec), "-i", str(out), "-frames:v", '1', "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True).stdout
+            mid = (120 * 320 + 160) * 3
+            r, g, b = raw[mid], raw[mid + 1], raw[mid + 2]
+            assert r < 20 and b > 200, f"gap at t={t_sec} leaked color rgb=({r},{g},{b})"
+
+        # During V2 clip (t=1.0), screen blend of blue + red yields magenta (~[255,0,255])
+        raw_mid = subprocess.run([ff, "-ss", "1.0", "-i", str(out), "-frames:v", '1', "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True).stdout
+        mid = (120 * 320 + 160) * 3
+        assert raw_mid[mid] > 200 and raw_mid[mid + 2] > 200
+
+    def test_static_xy_transform_shifts_frame_without_scale_or_rotate(self, tmp_path: Path, project: Project):
+        import subprocess
+        from hatcut.core.timeline import Clip, Transform
+
+        ff = ffmpeg.ffmpeg_path()
+        white = tmp_path / "white.mp4"
+        subprocess.run([ff, "-y", "-f", "lavfi", "-i", "color=c=white:s=320x240:d=1", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(white)], check=True, capture_output=True)
+
+        tl = project.timeline
+        tl.width, tl.height = 320, 240
+        tl.ensure_track("video").clips.append(
+            Clip(source=str(white), start=0.0, duration=1.0, transform=Transform(x=100, y=60))
+        )
+        out = tmp_path / "shifted.mp4"
+        pipeline.render(pipeline.build_job(tl, "web-720p", output=out, width=320, height=240, prefer_hardware=False))
+        raw = subprocess.run([ff, "-ss", "0.2", "-i", str(out), "-frames:v", '1', "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True).stdout
+        tl_px = (10 * 320 + 10) * 3
+        br_px = (180 * 320 + 220) * 3
+        assert raw[tl_px] < 20 and raw[br_px] > 230
+
+    def test_cli_add_start_not_overridden_by_append_default(self):
+        from hatcut.cli import build_parser
+        args = build_parser().parse_args(["add", "p.hatcut", "clip.mp4", "--start", "4.5"])
+        assert args.start == 4.5
+        assert args.append is False

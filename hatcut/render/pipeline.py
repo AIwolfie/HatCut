@@ -108,18 +108,23 @@ def build_job(timeline: Timeline, preset_name: str, output: str | Path | None = 
         prefer_hardware=prefer_hardware,
     )
 
-    plan = graph_mod.build_plan(timeline, workdir=workdir)
+    plan = graph_mod.build_plan(
+        timeline, workdir=workdir,
+        include_video=not preset.is_audio_only,
+        include_audio=bool(preset.acodec) and not preset.is_image_sequence,
+    )
 
-    segments = [plan.filter_complex]
+    segments = [plan.filter_complex] if plan.filter_complex else []
     video_label = plan.video_label
 
-    video_label, scale_segment = _scale_stage(plan, preset, timeline)
-    if scale_segment:
-        segments.append(scale_segment)
+    if not preset.is_audio_only:
+        video_label, scale_segment = _scale_stage(plan, preset, timeline)
+        if scale_segment:
+            segments.append(scale_segment)
 
-    if preset.is_image_sequence:
-        video_label, gif_segment = _gif_stage(video_label, preset)
-        segments.append(gif_segment)
+        if preset.is_image_sequence:
+            video_label, gif_segment = _gif_stage(video_label, preset)
+            segments.append(gif_segment)
 
     filter_complex = ";".join(segments)
 
@@ -140,9 +145,11 @@ def build_job(timeline: Timeline, preset_name: str, output: str | Path | None = 
         if plan.audio_label:
             command += ["-map", f"[{plan.audio_label}]"]
         command += ["-vn"]
+    elif preset.is_image_sequence:
+        command += ["-map", f"[{video_label}]", "-an"]
     else:
         command += ["-map", f"[{video_label}]"]
-        if plan.audio_label:
+        if plan.audio_label and preset.acodec:
             command += ["-map", f"[{plan.audio_label}]"]
         else:
             command += ["-an"]

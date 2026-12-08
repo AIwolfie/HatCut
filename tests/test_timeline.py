@@ -240,3 +240,55 @@ class TestValidation:
         problems = timeline.validate()
         assert any("overlap" in p for p in problems)
         assert any(a.id in p or b.id in p for p in problems)
+
+
+class TestLocksAndKeyframesOnSplit:
+    def test_locked_track_blocks_trim_split_remove_and_ripple(self):
+        from hatcut.core.errors import TimelineError
+
+        timeline = Timeline()
+        track = timeline.ensure_track("video")
+        clip = timeline.add_clip(make(start=0.0, duration=4.0), track_id=track.id)
+        track.locked = True
+
+        with pytest.raises(TimelineError, match="locked"):
+            timeline.trim_clip(clip.id, duration=2.0)
+        with pytest.raises(TimelineError, match="locked"):
+            timeline.split_clip(clip.id, 2.0)
+        with pytest.raises(TimelineError, match="locked"):
+            timeline.remove_clip(clip.id)
+        with pytest.raises(TimelineError, match="locked"):
+            timeline.ripple_delete(clip.id)
+
+    def test_split_partitions_and_shifts_transform_and_mask_keyframes(self):
+        timeline = Timeline()
+        clip = make(duration=4.0)
+        clip.transform_keyframes = [
+            {"time": 0.0, "scale": 1.0, "x": 0.0, "opacity": 1.0},
+            {"time": 4.0, "scale": 2.0, "x": 100.0, "opacity": 0.2},
+        ]
+        clip.effects = [{
+            "type": "rectangle_mask",
+            "params": {"x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5},
+            "keyframes": [
+                {"time": 0.0, "params": {"x": 0.1, "w": 0.5}},
+                {"time": 4.0, "params": {"x": 0.5, "w": 0.3}},
+            ],
+        }]
+        timeline.add_clip(clip, track_kind="video")
+
+        left, right = timeline.split_clip(clip.id, 2.0)
+
+        assert [k["time"] for k in left.transform_keyframes] == [0.0, 2.0]
+        assert left.transform_keyframes[-1]["scale"] == pytest.approx(1.5)
+        assert [k["time"] for k in right.transform_keyframes] == [0.0, 2.0]
+        assert right.transform_keyframes[0]["scale"] == pytest.approx(1.5)
+        assert right.transform_keyframes[-1]["scale"] == pytest.approx(2.0)
+
+        lk = left.effects[0]["keyframes"]
+        rk = right.effects[0]["keyframes"]
+        assert [k["time"] for k in lk] == [0.0, 2.0]
+        assert lk[-1]["params"]["x"] == pytest.approx(0.3)
+        assert [k["time"] for k in rk] == [0.0, 2.0]
+        assert rk[0]["params"]["x"] == pytest.approx(0.3)
+        assert rk[-1]["params"]["x"] == pytest.approx(0.5)

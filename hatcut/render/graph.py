@@ -214,10 +214,12 @@ class GraphBuilder:
     # -- segment construction -------------------------------------------
 
     def _segments(self, track: Track) -> list[tuple[Clip | None, float]]:
-        """Flatten a track into clip and gap segments with their durations."""
+        """Flatten a track into enabled clip and gap segments with their durations."""
         out: list[tuple[Clip | None, float]] = []
         cursor = 0.0
         for clip in track.sorted_clips():
+            if not clip.enabled:
+                continue
             if clip.start > cursor + 1e-6:
                 out.append((None, round(clip.start - cursor, 6)))
             out.append((clip, clip.duration))
@@ -262,7 +264,7 @@ class GraphBuilder:
                 "-i", str(clip.source),
             ])
 
-        steps = video_chain(clip, ctx, is_image=is_image)
+        steps = video_chain(clip, ctx, is_image=is_image, pre_sought=not is_image)
         self.filters.append(chain(f"{index}:v", steps, label_out))
         return label_out
 
@@ -299,7 +301,7 @@ class GraphBuilder:
             "-ss", f"{clip.in_point:.6f}",
             "-i", str(clip.source),
         ])
-        steps = audio_chain(clip, ctx)
+        steps = audio_chain(clip, ctx, pre_sought=True)
         self.filters.append(chain(f"{index}:a", steps, label_out))
         return label_out
 
@@ -522,7 +524,70 @@ class GraphBuilder:
 
     # -- entry point -----------------------------------------------------
 
-    def build(self) -> RenderPlan:
+    @staticmethod
+    def _clip_blend_spec(clip: Clip, track: Track) -> tuple[str, float]:
+        track_blend = getattr(track, "blend_mode", "normal") or "normal"
+        clip_blend = getattr(clip, "blend_mode", "normal") or "normal"
+        if clip_blend != "normal":
+            return clip_blend, 1.0
+        for eff in getattr(clip, "effects", []) or []:
+            if isinstance(eff, dict) and (eff.get("type") or eff.get("name")) == "blend_mode":
+                p = eff.get("params") or {}
+                m = str(p.get("mode", "screen"))
+                op = max(0.0, min(1.0, float(p.get("opacity", 1.0))))
+                return m, op
+        return track_blend, 1.0
+
+    def _composite_overlay(self, base_label: str, top_label: str,
+                           mode: str = "normal", opacity: float = 1.0) -> str:
+        """Composite an RGBA overlay layer over a base stream respecting alpha."""
+        out_label = self._next("vcomp")
+        if (not mode or mode == "normal") and opacity >= 0.999:
+            self.filters.append(
+                f"[{base_label}][{top_label}]overlay=0:0:"
+                f"eof_action=pass:shortest=0[{out_label}]"
+            )
+            return out_label
+
+        blend_mode = "normal" if not mode else mode
+        if blend_mode == "normal":
+            t_adj = self._next("vtop")
+            self.filters.append(
+                f"[{top_label}]format=rgba,colorchannelmixer=aa={opacity:.4g}[{t_adj}]"
+            )
+            self.filters.append(
+                f"[{base_label}][{t_adj}]overlay=0:0:"
+                f"eof_action=pass:shortest=0[{out_label}]"
+            )
+            return out_label
+
+        b_bg = self._next("vbg")
+        b_src = self._next("vbsrc")
+        t_src = self._next("vtsrc")
+        t_asrc = self._next("vtasrc")
+        b_rgb = self._next("vbrgb")
+        t_rgb = self._next("vtrgb")
+        blended = self._next("vblend")
+        t_alpha = self._next("valpha")
+        top_rgba = self._next("vtrgba")
+
+        self.filters.append(f"[{base_label}]split[{b_bg}][{b_src}]")
+        self.filters.append(f"[{top_label}]split[{t_src}][{t_asrc}]")
+        self.filters.append(f"[{b_src}]format=rgb24[{b_rgb}]")
+        self.filters.append(f"[{t_src}]format=rgb24[{t_rgb}]")
+        self.filters.append(
+            f"[{b_rgb}][{t_rgb}]blend=all_mode={blend_mode}:"
+            f"all_opacity={opacity:.4g}:shortest=1[{blended}]"
+        )
+        self.filters.append(f"[{t_asrc}]alphaextract[{t_alpha}]")
+        self.filters.append(f"[{blended}][{t_alpha}]alphamerge,format=yuva420p[{top_rgba}]")
+        self.filters.append(
+            f"[{b_bg}][{top_rgba}]overlay=0:0:eof_action=pass:shortest=0[{out_label}]"
+        )
+        return out_label
+
+    def build(self, *, include_video: bool = True,
+              include_audio: bool = True) -> RenderPlan:
         timeline = self.timeline
         if timeline.is_empty():
             raise HatcutError("nothing to render -- the timeline has no clips")
@@ -536,153 +601,181 @@ class GraphBuilder:
         duration = timeline.duration
 
         # ---- video -----------------------------------------------------
-        video_tracks = timeline.tracks_of("video")
-        composite = ""
-        composite_duration = 0.0
+        video_out = ""
+        if include_video:
+            video_tracks = timeline.tracks_of("video")
+            composite = ""
+            composite_duration = 0.0
 
-        for index, track in enumerate(video_tracks):
-            rendered = self._render_video_track(
-                track, is_base=(index == 0), min_duration=duration,
-            )
-            if rendered is None:
-                continue
-            label, track_duration = rendered
+            for index, track in enumerate(video_tracks):
+                track_blend = getattr(track, "blend_mode", "normal") or "normal"
+                enabled_clips = [c for c in track.sorted_clips() if c.enabled]
+                per_clip_blends = (
+                    index > 0 and composite
+                    and not any(c.transition for c in enabled_clips)
+                    and any(self._clip_blend_spec(c, track) != (track_blend, 1.0)
+                            for c in enabled_clips)
+                )
+
+                if per_clip_blends:
+                    for clip in enabled_clips:
+                        clip_label = self._video_segment(
+                            clip, clip.duration, self.overlay_ctx, transparent_gaps=True,
+                        )
+                        if clip.start > 1e-6:
+                            gap = self._video_segment(
+                                None, clip.start, self.overlay_ctx, transparent_gaps=True,
+                            )
+                            joined = self._next("vjoin")
+                            self.filters.append(
+                                f"[{gap}][{clip_label}]concat=n=2:v=1:a=0[{joined}]"
+                            )
+                            clip_layer = joined
+                        else:
+                            clip_layer = clip_label
+                        mode, opacity = self._clip_blend_spec(clip, track)
+                        composite = self._composite_overlay(composite, clip_layer, mode, opacity)
+                        composite_duration = max(composite_duration, clip.end)
+                    continue
+
+                rendered = self._render_video_track(
+                    track, is_base=(index == 0), min_duration=duration,
+                )
+                if rendered is None:
+                    continue
+                label, track_duration = rendered
+
+                if not composite:
+                    composite = label
+                    composite_duration = track_duration
+                    continue
+
+                composite = self._composite_overlay(composite, label, track_blend, 1.0)
+                composite_duration = max(composite_duration, track_duration)
 
             if not composite:
-                composite = label
-                composite_duration = track_duration
-                continue
-
-            out_label = self._next("vcomp")
-            track_blend = getattr(track, "blend_mode", "normal")
-            if track_blend and track_blend != "normal":
-                # Ensure input formats are compatible with blend
+                # Audio-only project: synthesise a black bed so the graph still has
+                # a video stream to map.
+                index = self._add_input([
+                    "-f", "lavfi", "-t", f"{duration:.6f}",
+                    "-i", f"color=c=black:s={timeline.width}x{timeline.height}"
+                         f":r={timeline.fps:g}",
+                ])
+                composite = self._next("vbase")
                 self.filters.append(
-                    f"[{composite}][{label}]blend=all_mode={track_blend}:all_opacity=1.0[{out_label}]"
+                    chain(f"{index}:v", ["format=yuv420p", "setsar=1"], composite)
                 )
-            else:
-                self.filters.append(
-                    f"[{composite}][{label}]overlay=0:0:"
-                    f"eof_action=pass:shortest=0[{out_label}]"
-                )
-            composite = out_label
-            composite_duration = max(composite_duration, track_duration)
 
-        if not composite:
-            # Audio-only project: synthesise a black bed so the graph still has
-            # a video stream to map.
-            index = self._add_input([
-                "-f", "lavfi", "-t", f"{duration:.6f}",
-                "-i", f"color=c=black:s={timeline.width}x{timeline.height}"
-                     f":r={timeline.fps:g}",
-            ])
-            composite = self._next("vbase")
+            # Everything above the base layer worked in RGBA; flatten once, here.
+            flat = self._next("vflat")
+            self.filters.append(f"[{composite}]format=yuv420p[{flat}]")
+            composite = flat
+
+            # ---- text --------------------------------------------------
+            for track in timeline.tracks_of("text"):
+                composite = self._render_text(track, composite, duration)
+
+            # Trim to the true project length: overlays can run long when an upper
+            # track's last clip extends past the base.
+            video_out = self._next("vout")
             self.filters.append(
-                chain(f"{index}:v", ["format=yuv420p", "setsar=1"], composite)
+                f"[{composite}]trim=duration={duration:.6f},setpts=PTS-STARTPTS"
+                f"[{video_out}]"
             )
-
-        # Everything above the base layer worked in RGBA; flatten once, here.
-        flat = self._next("vflat")
-        self.filters.append(f"[{composite}]format=yuv420p[{flat}]")
-        composite = flat
-
-        # ---- text ------------------------------------------------------
-        for track in timeline.tracks_of("text"):
-            composite = self._render_text(track, composite, duration)
-
-        # Trim to the true project length: overlays can run long when an upper
-        # track's last clip extends past the base.
-        video_out = self._next("vout")
-        self.filters.append(
-            f"[{composite}]trim=duration={duration:.6f},setpts=PTS-STARTPTS"
-            f"[{video_out}]"
-        )
 
         # ---- audio -----------------------------------------------------
-        self._collect_linked_transitions()
-
-        audio_labels: list[str] = []
-        ducked_tracks: list[tuple[str, Track]] = []
-        voice_tracks: list[str] = []
-
-        for track in timeline.tracks_of("audio"):
-            rendered = self._render_audio_track(track)
-            if rendered is not None:
-                lbl = rendered[0]
-                audio_labels.append(lbl)
-                if getattr(track, "ducking", False):
-                    ducked_tracks.append((lbl, track))
-                else:
-                    voice_tracks.append(lbl)
-
         audio_out = ""
-        if audio_labels:
-            # apad extends with silence, then atrim cuts to the exact project
-            # length. Without it, an edit whose sound stops before its picture
-            # produces an MP4 whose streams disagree on duration.
-            tail = f"apad,atrim=duration={duration:.6f},asetpts=PTS-STARTPTS"
+        if include_audio:
+            self._collect_linked_transitions()
 
-            if ducked_tracks and voice_tracks:
-                # Duck background tracks against dialogue/voice tracks:
-                if len(voice_tracks) == 1:
-                    voice_mix = voice_tracks[0]
+            audio_labels: list[str] = []
+            ducked_tracks: list[tuple[str, Track]] = []
+            voice_tracks: list[str] = []
+
+            for track in timeline.tracks_of("audio"):
+                rendered = self._render_audio_track(track)
+                if rendered is not None:
+                    lbl = rendered[0]
+                    audio_labels.append(lbl)
+                    if getattr(track, "ducking", False):
+                        ducked_tracks.append((lbl, track))
+                    else:
+                        voice_tracks.append(lbl)
+
+            if audio_labels:
+                # apad extends with silence, then atrim cuts to the exact project
+                # length. Without it, an edit whose sound stops before its picture
+                # produces an MP4 whose streams disagree on duration.
+                tail = f"apad,atrim=duration={duration:.6f},asetpts=PTS-STARTPTS"
+
+                if ducked_tracks and voice_tracks:
+                    # Duck background tracks against dialogue/voice tracks:
+                    if len(voice_tracks) == 1:
+                        voice_mix = voice_tracks[0]
+                    else:
+                        voice_mix = self._next("avmix")
+                        joined_v = "".join(f"[{vl}]" for vl in voice_tracks)
+                        self.filters.append(
+                            f"{joined_v}amix=inputs={len(voice_tracks)}:"
+                            f"duration=longest:dropout_transition=0:normalize=0[{voice_mix}]"
+                        )
+
+                    n_splits = len(ducked_tracks) + 1
+                    split_labels = [self._next("avsp") for _ in range(n_splits)]
+                    self.filters.append(
+                        f"[{voice_mix}]asplit={n_splits}"
+                        + "".join(f"[{lbl}]" for lbl in split_labels)
+                    )
+
+                    ducked_outs = []
+                    for (d_lbl, d_trk), sc_voice in zip(ducked_tracks, split_labels[:-1]):
+                        d_out = self._next("aduck")
+                        th = getattr(d_trk, "duck_threshold", 0.1)
+                        rt = getattr(d_trk, "duck_ratio", 4.0)
+                        atk = getattr(d_trk, "duck_attack", 50.0)
+                        rel = getattr(d_trk, "duck_release", 300.0)
+                        self.filters.append(
+                            f"[{d_lbl}][{sc_voice}]sidechaincompress=threshold={th:.4f}:"
+                            f"ratio={rt:.2f}:attack={atk:.1f}:release={rel:.1f}[{d_out}]"
+                        )
+                        ducked_outs.append(d_out)
+
+                    final_ins = ducked_outs + [split_labels[-1]]
+                    mixed = self._next("amix")
+                    all_j = "".join(f"[{fl}]" for fl in final_ins)
+                    self.filters.append(
+                        f"{all_j}amix=inputs={len(final_ins)}:"
+                        f"duration=longest:dropout_transition=0:normalize=0[{mixed}]"
+                    )
+                    audio_out = self._next("aout")
+                    self.filters.append(f"[{mixed}]{tail}[{audio_out}]")
+                elif len(audio_labels) == 1:
+                    audio_out = self._next("aout")
+                    self.filters.append(f"[{audio_labels[0]}]{tail}[{audio_out}]")
                 else:
-                    voice_mix = self._next("avmix")
-                    joined_v = "".join(f"[{vl}]" for vl in voice_tracks)
+                    mixed = self._next("amix")
+                    joined = "".join(f"[{label}]" for label in audio_labels)
                     self.filters.append(
-                        f"{joined_v}amix=inputs={len(voice_tracks)}:"
-                        f"duration=longest:dropout_transition=0:normalize=0[{voice_mix}]"
+                        f"{joined}amix=inputs={len(audio_labels)}:"
+                        f"duration=longest:dropout_transition=0:normalize=0[{mixed}]"
                     )
-
-                ducked_outs = []
-                for d_lbl, d_trk in ducked_tracks:
-                    d_out = self._next("aduck")
-                    th = getattr(d_trk, "duck_threshold", 0.1)
-                    rt = getattr(d_trk, "duck_ratio", 4.0)
-                    atk = getattr(d_trk, "duck_attack", 50.0)
-                    rel = getattr(d_trk, "duck_release", 300.0)
-                    self.filters.append(
-                        f"[{d_lbl}][{voice_mix}]sidechaincompress=threshold={th:.4f}:"
-                        f"ratio={rt:.2f}:attack={atk:.1f}:release={rel:.1f}[{d_out}]"
-                    )
-                    ducked_outs.append(d_out)
-
-                final_ins = ducked_outs + [voice_mix]
-                mixed = self._next("amix")
-                all_j = "".join(f"[{fl}]" for fl in final_ins)
-                self.filters.append(
-                    f"{all_j}amix=inputs={len(final_ins)}:"
-                    f"duration=longest:dropout_transition=0:normalize=0[{mixed}]"
-                )
-                audio_out = self._next("aout")
-                self.filters.append(f"[{mixed}]{tail}[{audio_out}]")
-            elif len(audio_labels) == 1:
-                audio_out = self._next("aout")
-                self.filters.append(f"[{audio_labels[0]}]{tail}[{audio_out}]")
+                    audio_out = self._next("aout")
+                    self.filters.append(f"[{mixed}]{tail}[{audio_out}]")
             else:
-                mixed = self._next("amix")
-                joined = "".join(f"[{label}]" for label in audio_labels)
-                self.filters.append(
-                    f"{joined}amix=inputs={len(audio_labels)}:"
-                    f"duration=longest:dropout_transition=0:normalize=0[{mixed}]"
-                )
+                self._warn("no audio tracks -- the export will be silent")
+                index = self._add_input([
+                    "-f", "lavfi", "-t", f"{duration:.6f}",
+                    "-i", f"anullsrc=r={timeline.sample_rate}:cl=stereo",
+                ])
                 audio_out = self._next("aout")
-                self.filters.append(f"[{mixed}]{tail}[{audio_out}]")
-        else:
-            self._warn("no audio tracks -- the export will be silent")
-            index = self._add_input([
-                "-f", "lavfi", "-t", f"{duration:.6f}",
-                "-i", f"anullsrc=r={timeline.sample_rate}:cl=stereo",
-            ])
-            audio_out = self._next("aout")
-            self.filters.append(
-                chain(f"{index}:a", [
-                    f"atrim=duration={duration:.6f}",
-                    "asetpts=PTS-STARTPTS",
-                    f"aresample={timeline.sample_rate}",
-                    "aformat=sample_fmts=fltp:channel_layouts=stereo",
-                ], audio_out)
-            )
+                self.filters.append(
+                    chain(f"{index}:a", [
+                        f"atrim=duration={duration:.6f}",
+                        "asetpts=PTS-STARTPTS",
+                        f"aresample={timeline.sample_rate}",
+                        "aformat=sample_fmts=fltp:channel_layouts=stereo",
+                    ], audio_out)
+                )
 
         return RenderPlan(
             inputs=self.inputs,
@@ -695,6 +788,9 @@ class GraphBuilder:
         )
 
 
-def build_plan(timeline: Timeline, *, workdir: Path | None = None) -> RenderPlan:
+def build_plan(timeline: Timeline, *, workdir: Path | None = None,
+               include_video: bool = True, include_audio: bool = True) -> RenderPlan:
     """Compile a timeline into a render plan."""
-    return GraphBuilder(timeline, workdir=workdir).build()
+    return GraphBuilder(timeline, workdir=workdir).build(
+        include_video=include_video, include_audio=include_audio,
+    )

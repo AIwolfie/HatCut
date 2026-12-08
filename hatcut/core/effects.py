@@ -17,7 +17,7 @@ from typing import Any, Callable, Literal
 
 from .errors import HatcutError
 
-ParamType = Literal["float", "int", "bool", "color", "choice", "points"]
+ParamType = Literal["float", "int", "bool", "color", "choice", "points", "file"]
 
 
 @dataclass(frozen=True)
@@ -39,7 +39,7 @@ class Param:
             return bool(value)
         if self.type == "choice":
             return value if value in self.choices else self.default
-        if self.type == "color":
+        if self.type in ("color", "file"):
             return str(value)
         if self.type == "points":
             if isinstance(value, (list, tuple)):
@@ -203,7 +203,7 @@ def _build_invert(params, ctx):
 
 def _build_opacity(params, ctx):
     alpha = _clamp(params["alpha"], 0.0, 1.0)
-    return f"format=rgba,colorchannelmixer=aa={alpha:.4g},format=yuv420p"
+    return f"format=rgba,colorchannelmixer=aa={alpha:.4g}"
 
 
 def _build_fade_in(params, ctx):
@@ -234,10 +234,6 @@ def _build_gain(params, ctx):
     return f"volume={params['db']:.4g}dB"
 
 
-def _build_pitch(params, ctx):
-    return f"rubberband=pitch={params['ratio']:.4g}"
-
-
 def _build_speed_audio(params, ctx):
     return f"atempo={_clamp(params['factor'], 0.5, 100.0):.4g}"
 
@@ -265,6 +261,77 @@ import math
 # Mask builders.
 # --------------
 
+def _mask_wrap(inside_expr: str, inverted: bool, feather: float) -> str:
+    """Wrap an inside boolean expression into an RGBA mask + optional feathering chain."""
+    alpha_expr = f"if({inside_expr},0,alpha(X,Y))" if inverted else f"if({inside_expr},alpha(X,Y),0)"
+    steps = [
+        "format=rgba",
+        f"geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='{alpha_expr}'",
+    ]
+    if feather > 0.1:
+        steps.append(f"gblur=sigma={feather:.2f}:planes=8")
+    return ",".join(steps)
+
+
+def _extract_pt_coords(raw_pt: Any) -> tuple[float, float] | None:
+    """Normalise a dict {x, y} or 2-sequence polygon point to floats."""
+    if isinstance(raw_pt, dict):
+        return (float(raw_pt.get("x", 0.0)), float(raw_pt.get("y", 0.0)))
+    if isinstance(raw_pt, (list, tuple)) and len(raw_pt) >= 2:
+        return (float(raw_pt[0]), float(raw_pt[1]))
+    return None
+
+
+def _triangulate_polygon_indices(pts: list[tuple[float, float]]) -> list[tuple[int, int, int]]:
+    """Triangulate a 2D simple polygon into vertex index triples via ear-clipping."""
+    n = len(pts)
+    if n < 3:
+        return []
+
+    area = sum(pts[i][0] * pts[(i + 1) % n][1] - pts[(i + 1) % n][0] * pts[i][1] for i in range(n))
+    indices = list(range(n))
+    if area < 0:
+        indices.reverse()
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    def in_triangle(p, a, b, c):
+        cp1 = cross(a, b, p)
+        cp2 = cross(b, c, p)
+        cp3 = cross(c, a, p)
+        return cp1 >= -1e-6 and cp2 >= -1e-6 and cp3 >= -1e-6
+
+    triangles: list[tuple[int, int, int]] = []
+    max_iters = 4 * n
+    i = 0
+    while len(indices) > 2 and max_iters > 0:
+        max_iters -= 1
+        n_idx = len(indices)
+        prev_idx = indices[(i - 1) % n_idx]
+        curr_idx = indices[i % n_idx]
+        next_idx = indices[(i + 1) % n_idx]
+        a, b, c = pts[prev_idx], pts[curr_idx], pts[next_idx]
+        if cross(a, b, c) > 1e-6:
+            is_ear = True
+            for idx in indices:
+                if idx not in (prev_idx, curr_idx, next_idx):
+                    if in_triangle(pts[idx], a, b, c):
+                        is_ear = False
+                        break
+            if is_ear:
+                triangles.append((prev_idx, curr_idx, next_idx))
+                indices.pop(i % n_idx)
+                continue
+        i = (i + 1) % n_idx
+
+    if len(indices) > 2:
+        root = indices[0]
+        for k in range(1, len(indices) - 1):
+            triangles.append((root, indices[k], indices[k + 1]))
+    return triangles
+
+
 def _triangulate_polygon(pts: list[tuple[float, float]]) -> list[tuple[tuple[float, float], tuple[float, float], tuple[float, float]]]:
     """Triangulate a 2D simple polygon into triangles using ear-clipping."""
     if len(pts) < 3:
@@ -275,131 +342,18 @@ def _triangulate_polygon(pts: list[tuple[float, float]]) -> list[tuple[tuple[flo
             cleaned.append(pt)
     if len(cleaned) > 2 and (abs(cleaned[0][0] - cleaned[-1][0]) < 1e-5 and abs(cleaned[0][1] - cleaned[-1][1]) < 1e-5):
         cleaned.pop()
-    n = len(cleaned)
-    if n < 3:
-        return []
-
-    area = sum(cleaned[i][0] * cleaned[(i + 1) % n][1] - cleaned[(i + 1) % n][0] * cleaned[i][1] for i in range(n))
-    if area < 0:
-        cleaned = cleaned[::-1]
-
-    def cross(o, a, b):
-        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
-
-    def in_triangle(p, a, b, c):
-        cp1 = cross(a, b, p)
-        cp2 = cross(b, c, p)
-        cp3 = cross(c, a, p)
-        return (cp1 >= -1e-6 and cp2 >= -1e-6 and cp3 >= -1e-6)
-
-    indices = list(range(n))
-    triangles = []
-    max_iters = 3 * n
-    i = 0
-    while len(indices) > 2 and max_iters > 0:
-        max_iters -= 1
-        n_idx = len(indices)
-        prev_idx = indices[(i - 1) % n_idx]
-        curr_idx = indices[i % n_idx]
-        next_idx = indices[(i + 1) % n_idx]
-        a = cleaned[prev_idx]
-        b = cleaned[curr_idx]
-        c = cleaned[next_idx]
-        if cross(a, b, c) > 1e-6:
-            is_ear = True
-            for k in range(n_idx):
-                idx = indices[k]
-                if idx not in (prev_idx, curr_idx, next_idx):
-                    if in_triangle(cleaned[idx], a, b, c):
-                        is_ear = False
-                        break
-            if is_ear:
-                triangles.append((a, b, c))
-                indices.pop(i % n_idx)
-                continue
-        i = (i + 1) % n_idx
-
-    if len(indices) > 2:
-        root = cleaned[indices[0]]
-        for k in range(1, len(indices) - 1):
-            triangles.append((root, cleaned[indices[k]], cleaned[indices[k + 1]]))
-    return triangles
+    tri_indices = _triangulate_polygon_indices(cleaned)
+    return [(cleaned[i0], cleaned[i1], cleaned[i2]) for i0, i1, i2 in tri_indices]
 
 
-def _build_freeform_mask(params, ctx):
-    """Free-form polygon mask with keyframeable point positions."""
-    raw_points = params.get("points") or params.get("points_default") or []
-    if not isinstance(raw_points, (list, tuple)) or len(raw_points) < 3:
-        return "null"
-
-    points: list[tuple[float, float]] = []
-    for p in raw_points:
-        if isinstance(p, dict):
-            points.append((float(p.get("x", 0.0)) * ctx.width, float(p.get("y", 0.0)) * ctx.height))
-        elif isinstance(p, (list, tuple)) and len(p) >= 2:
-            points.append((float(p[0]) * ctx.width, float(p[1]) * ctx.height))
-
-    if len(points) < 3:
-        return "null"
-
-    triangles = _triangulate_polygon(points)
-    if not triangles:
-        return "null"
-
-    feather = _clamp(float(params.get("feathering", 0.0)), 0.0, 200.0)
-    inverted = bool(params.get("inverted", False))
-
-    tri_exprs = []
-    for a, b, c in triangles:
-        e1 = f"gte((X-{a[0]:.2f})*({b[1]-a[1]:.2f})-(Y-{a[1]:.2f})*({b[0]-a[0]:.2f}),0)"
-        e2 = f"gte((X-{b[0]:.2f})*({c[1]-b[1]:.2f})-(Y-{b[1]:.2f})*({c[0]-b[0]:.2f}),0)"
-        e3 = f"gte((X-{c[0]:.2f})*({a[1]-c[1]:.2f})-(Y-{c[1]:.2f})*({a[0]-c[0]:.2f}),0)"
-        tri_exprs.append(f"({e1}*{e2}*{e3})")
-
-    inside = f"gt({'+'.join(tri_exprs)},0)"
-    alpha_expr = f"if({inside},0,255)" if inverted else f"if({inside},255,0)"
-
-    steps = [
-        "format=rgba",
-        f"geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='{alpha_expr}'",
-    ]
-    if feather > 0.1:
-        steps.append(f"gblur=sigma={feather:.2f}:planes=8")
-    return ",".join(steps)
-
-
-def _build_polygon_mask(params, ctx):
-    """A fixed polygon mask with editable vertices and feathered edge."""
-    return _build_freeform_mask(params, ctx)
-
-
-def _build_time_expr(keyframes: list[dict] | None, param_name: str, default_val: float) -> str:
-    """Build a piece-wise linear interpolation expression over time T in FFmpeg geq.
-
-    If keyframes is None or has <= 1 keyframes with param_name, returns the constant string.
-    """
-    if not keyframes or not isinstance(keyframes, list):
+def _build_piecewise_time_expr(samples: list[tuple[float, float]], default_val: float) -> str:
+    """Build a piecewise linear interpolation expression over time T in FFmpeg geq."""
+    if not samples:
         return f"{default_val:.4f}"
-
-    kfs: list[tuple[float, float]] = []
-    for kf in keyframes:
-        if isinstance(kf, dict) and "params" in kf and isinstance(kf["params"], dict):
-            if param_name in kf["params"]:
-                try:
-                    t = max(0.0, float(kf.get("time", 0.0)))
-                    v = float(kf["params"][param_name])
-                    kfs.append((t, v))
-                except (TypeError, ValueError):
-                    continue
-
-    if not kfs:
-        return f"{default_val:.4f}"
-    kfs.sort(key=lambda x: x[0])
-
+    kfs = sorted(samples, key=lambda x: x[0])
     if len(kfs) == 1:
         return f"{kfs[0][1]:.4f}"
 
-    # Multiple keyframes: nested if-conditions over T
     expr = f"{kfs[-1][1]:.4f}"
     for i in range(len(kfs) - 2, -1, -1):
         t0, v0 = kfs[i]
@@ -410,8 +364,127 @@ def _build_time_expr(keyframes: list[dict] | None, param_name: str, default_val:
     return expr
 
 
+def _build_time_expr(keyframes: list[dict] | None, param_name: str, default_val: float) -> str:
+    """Build an FFmpeg geq time expression for a scalar keyframed mask parameter."""
+    if not keyframes or not isinstance(keyframes, list):
+        return f"{default_val:.4f}"
+
+    samples: list[tuple[float, float]] = []
+    for kf in keyframes:
+        if isinstance(kf, dict) and isinstance(kf.get("params"), dict) and param_name in kf["params"]:
+            try:
+                t = max(0.0, float(kf.get("time", 0.0)))
+                v = float(kf["params"][param_name])
+                samples.append((t, v))
+            except (TypeError, ValueError):
+                continue
+    return _build_piecewise_time_expr(samples, default_val)
+
+
+def _build_point_time_expr(keyframes: list[dict], pt_idx: int, axis: int, default_val: float) -> str:
+    """Build an FFmpeg geq time expression for a single polygon vertex coordinate."""
+    samples: list[tuple[float, float]] = []
+    for kf in keyframes:
+        if isinstance(kf, dict) and isinstance(kf.get("params"), dict):
+            raw_pts = kf["params"].get("points")
+            if isinstance(raw_pts, (list, tuple)) and len(raw_pts) > pt_idx:
+                coords = _extract_pt_coords(raw_pts[pt_idx])
+                if coords is not None:
+                    samples.append((max(0.0, float(kf.get("time", 0.0))), coords[axis]))
+    return _build_piecewise_time_expr(samples, default_val)
+
+
+def _effective_static_params(params: dict) -> dict:
+    """When a mask has a single keyframe, read static parameters from that keyframe."""
+    keyframes = params.get("_keyframes") or params.get("keyframes")
+    if isinstance(keyframes, list) and len(keyframes) == 1 and isinstance(keyframes[0], dict):
+        merged = dict(params)
+        merged.update(keyframes[0].get("params") or {})
+        return merged
+    return params
+
+
+def _build_freeform_mask(params, ctx):
+    """Free-form / Custom polygon mask with keyframeable vertex anchor positions."""
+    params = _effective_static_params(params)
+    raw_points = params.get("points") or params.get("points_default") or []
+    if not isinstance(raw_points, (list, tuple)) or len(raw_points) < 3:
+        return "null"
+
+    norm_points: list[tuple[float, float]] = []
+    for raw in raw_points:
+        coords = _extract_pt_coords(raw)
+        if coords is not None:
+            norm_points.append(coords)
+
+    if len(norm_points) < 3:
+        return "null"
+
+    feather = _clamp(float(params.get("feathering", 0.0)), 0.0, 200.0)
+    inverted = bool(params.get("inverted", False))
+
+    keyframes = params.get("_keyframes") or params.get("keyframes")
+    valid_kfs = [
+        kf for kf in (keyframes or [])
+        if isinstance(kf, dict) and isinstance(kf.get("params"), dict) and kf["params"].get("points")
+    ]
+
+    if len(valid_kfs) <= 1:
+        px_points = [(x * ctx.width, y * ctx.height) for x, y in norm_points]
+        triangles = _triangulate_polygon(px_points)
+        if not triangles:
+            return "null"
+        tri_exprs = []
+        for a, b, c in triangles:
+            # Match cross(u, v, P) >= 0 for positive-area triangles from _triangulate_polygon.
+            e1 = f"gte(({b[0]-a[0]:.2f})*(Y-{a[1]:.2f})-({b[1]-a[1]:.2f})*(X-{a[0]:.2f}),0)"
+            e2 = f"gte(({c[0]-b[0]:.2f})*(Y-{b[1]:.2f})-({c[1]-b[1]:.2f})*(X-{b[0]:.2f}),0)"
+            e3 = f"gte(({a[0]-c[0]:.2f})*(Y-{c[1]:.2f})-({a[1]-c[1]:.2f})*(X-{c[0]:.2f}),0)"
+            tri_exprs.append(f"({e1}*{e2}*{e3})")
+        inside = f"gt({'+'.join(tri_exprs)},0)"
+        return _mask_wrap(inside, inverted, feather)
+
+    # Animated vertex keyframes: triangulate base topology cleanly and animate each vertex.
+    cleaned_norm = [norm_points[0]]
+    for pt in norm_points[1:]:
+        if abs(pt[0] - cleaned_norm[-1][0]) > 1e-5 or abs(pt[1] - cleaned_norm[-1][1]) > 1e-5:
+            cleaned_norm.append(pt)
+    if len(cleaned_norm) > 2 and abs(cleaned_norm[0][0] - cleaned_norm[-1][0]) < 1e-5 and abs(cleaned_norm[0][1] - cleaned_norm[-1][1]) < 1e-5:
+        cleaned_norm.pop()
+
+    tri_indices = _triangulate_polygon_indices(cleaned_norm)
+    if not tri_indices:
+        return "null"
+
+    vx_exprs = [f"(({_build_point_time_expr(valid_kfs, i, 0, cleaned_norm[i][0])})*{ctx.width})" for i in range(len(cleaned_norm))]
+    vy_exprs = [f"(({_build_point_time_expr(valid_kfs, i, 1, cleaned_norm[i][1])})*{ctx.height})" for i in range(len(cleaned_norm))]
+
+    tri_exprs = []
+    for i0, i1, i2 in tri_indices:
+        # Use st(0..8)/ld(0..8) per triangle so vertex expressions evaluate once per vertex
+        # and winding swaps remain inside-consistent across animated keyframes.
+        tri_exprs.append(
+            f"(st(0,{vx_exprs[i0]});st(1,{vy_exprs[i0]});"
+            f"st(2,{vx_exprs[i1]});st(3,{vy_exprs[i1]});"
+            f"st(4,{vx_exprs[i2]});st(5,{vy_exprs[i2]});"
+            f"st(6,(X-ld(0))*(ld(3)-ld(1))-(Y-ld(1))*(ld(2)-ld(0)));"
+            f"st(7,(X-ld(2))*(ld(5)-ld(3))-(Y-ld(3))*(ld(4)-ld(2)));"
+            f"st(8,(X-ld(4))*(ld(1)-ld(5))-(Y-ld(5))*(ld(0)-ld(4)));"
+            f"(gte(ld(6),0)*gte(ld(7),0)*gte(ld(8),0)+lte(ld(6),0)*lte(ld(7),0)*lte(ld(8),0)))"
+        )
+
+    inside = f"gt({'+'.join(tri_exprs)},0)"
+    return _mask_wrap(inside, inverted, feather)
+
+
+def _build_polygon_mask(params, ctx):
+    """A fixed polygon mask with editable vertices and feathered edge."""
+    return _build_freeform_mask(params, ctx)
+
+
 def _build_linear_mask(params: dict, ctx: EffectContext) -> str:
     """Linear / split mask with position, angle, feathering, and optional keyframes."""
+    params = _effective_static_params(params)
     keyframes = params.get("_keyframes") or params.get("keyframes")
     has_kfs = bool(keyframes and isinstance(keyframes, list) and len(keyframes) > 1)
 
@@ -421,31 +494,64 @@ def _build_linear_mask(params: dict, ctx: EffectContext) -> str:
     feather = _clamp(float(params.get("feathering", 0.0)), 0.0, 200.0)
     inverted = bool(params.get("inverted", False))
 
-    rad = angle_default * math.pi / 180.0
-    nx = math.cos(rad)
-    ny = math.sin(rad)
-
     if not has_kfs:
+        # angle=0 corresponds to a horizontal cut keeping the lower half (normal = (0, 1)).
+        rad = angle_default * math.pi / 180.0
+        nx = -math.sin(rad)
+        ny = math.cos(rad)
         x0 = x_default * ctx.width
         y0 = y_default * ctx.height
         inside = f"gte({nx:.5f}*(X-{x0:.2f})+{ny:.5f}*(Y-{y0:.2f}),0)"
     else:
         x_expr = f"(({_build_time_expr(keyframes, 'x', x_default)})*{ctx.width})"
         y_expr = f"(({_build_time_expr(keyframes, 'y', y_default)})*{ctx.height})"
-        inside = f"gte({nx:.5f}*(X-({x_expr}))+{ny:.5f}*(Y-({y_expr})),0)"
+        ang_expr = _build_time_expr(keyframes, 'angle', angle_default)
+        nx_expr = f"(-sin(({ang_expr})*PI/180))"
+        ny_expr = f"(cos(({ang_expr})*PI/180))"
+        inside = f"gte({nx_expr}*(X-({x_expr}))+{ny_expr}*(Y-({y_expr})),0)"
 
-    alpha_expr = f"if({inside},0,255)" if inverted else f"if({inside},255,0)"
-    steps = [
-        "format=rgba",
-        f"geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='{alpha_expr}'",
-    ]
-    if feather > 0.1:
-        steps.append(f"gblur=sigma={feather:.2f}:planes=8")
-    return ",".join(steps)
+    return _mask_wrap(inside, inverted, feather)
+
+
+def _build_mirror_mask(params: dict, ctx: EffectContext) -> str:
+    """Mirror (parallel strip) mask keeping pixels inside two parallel lines equidistant from center."""
+    params = _effective_static_params(params)
+    keyframes = params.get("_keyframes") or params.get("keyframes")
+    has_kfs = bool(keyframes and isinstance(keyframes, list) and len(keyframes) > 1)
+
+    cx_default = float(params.get("cx", 0.5))
+    cy_default = float(params.get("cy", 0.5))
+    size_default = _clamp(float(params.get("size", 0.35)), 0.01, 1.0)
+    angle_default = float(params.get("angle", 0.0))
+    feather = _clamp(float(params.get("feathering", 0.0)), 0.0, 200.0)
+    inverted = bool(params.get("inverted", False))
+
+    if not has_kfs:
+        rad = angle_default * math.pi / 180.0
+        nx = -math.sin(rad)
+        ny = math.cos(rad)
+        cx = cx_default * ctx.width
+        cy = cy_default * ctx.height
+        span = math.hypot(nx * ctx.width, ny * ctx.height)
+        half_px = 0.5 * size_default * span
+        inside = f"lte(abs({nx:.5f}*(X-{cx:.2f})+{ny:.5f}*(Y-{cy:.2f})),{half_px:.2f})"
+    else:
+        cx_expr = f"(({_build_time_expr(keyframes, 'cx', cx_default)})*{ctx.width})"
+        cy_expr = f"(({_build_time_expr(keyframes, 'cy', cy_default)})*{ctx.height})"
+        size_expr = _build_time_expr(keyframes, 'size', size_default)
+        ang_expr = _build_time_expr(keyframes, 'angle', angle_default)
+        nx_expr = f"(-sin(({ang_expr})*PI/180))"
+        ny_expr = f"(cos(({ang_expr})*PI/180))"
+        span_expr = f"hypot(({nx_expr})*{ctx.width},({ny_expr})*{ctx.height})"
+        half_expr = f"(0.5*max(0.01,{size_expr})*{span_expr})"
+        inside = f"lte(abs({nx_expr}*(X-({cx_expr}))+{ny_expr}*(Y-({cy_expr}))),{half_expr})"
+
+    return _mask_wrap(inside, inverted, feather)
 
 
 def _build_ellipse_mask(params, ctx):
-    """Ellipse (rounded-oval) mask, keyframeable centre / radii / rotation."""
+    """Ellipse / Radial mask, keyframeable center / radii / rotation."""
+    params = _effective_static_params(params)
     keyframes = params.get("_keyframes") or params.get("keyframes")
     has_kfs = bool(keyframes and isinstance(keyframes, list) and len(keyframes) > 1)
 
@@ -453,7 +559,7 @@ def _build_ellipse_mask(params, ctx):
     cy_default = float(params.get("cy", 0.5))
     rx_default = max(0.01, float(params.get("rx", 0.3)))
     ry_default = max(0.01, float(params.get("ry", 0.3)))
-    rot = float(params.get("rotation", 0.0))
+    rot_default = float(params.get("rotation", 0.0))
     feather = _clamp(float(params.get("feathering", 0.0)), 0.0, 200.0)
     inverted = bool(params.get("inverted", False))
 
@@ -462,10 +568,10 @@ def _build_ellipse_mask(params, ctx):
         cy = cy_default * ctx.height
         rx = rx_default * ctx.width
         ry = ry_default * ctx.height
-        if abs(rot) < 1e-4:
+        if abs(rot_default) < 1e-4:
             q_expr = f"hypot((X-{cx:.2f})/{rx:.2f},(Y-{cy:.2f})/{ry:.2f})"
         else:
-            rad = rot * math.pi / 180.0
+            rad = rot_default * math.pi / 180.0
             cos_th = math.cos(rad)
             sin_th = math.sin(rad)
             q_expr = (
@@ -475,31 +581,23 @@ def _build_ellipse_mask(params, ctx):
     else:
         cx_expr = f"(({_build_time_expr(keyframes, 'cx', cx_default)})*{ctx.width})"
         cy_expr = f"(({_build_time_expr(keyframes, 'cy', cy_default)})*{ctx.height})"
-        rx_expr = f"(({_build_time_expr(keyframes, 'rx', rx_default)})*{ctx.width})"
-        ry_expr = f"(({_build_time_expr(keyframes, 'ry', ry_default)})*{ctx.height})"
-        if abs(rot) < 1e-4:
-            q_expr = f"hypot((X-({cx_expr}))/({rx_expr}),(Y-({cy_expr}))/({ry_expr}))"
-        else:
-            rad = rot * math.pi / 180.0
-            cos_th = math.cos(rad)
-            sin_th = math.sin(rad)
-            q_expr = (
-                f"hypot(({cos_th:.5f}*(X-({cx_expr}))+{sin_th:.5f}*(Y-({cy_expr})))/({rx_expr}),"
-                f"({-sin_th:.5f}*(X-({cx_expr}))+{cos_th:.5f}*(Y-({cy_expr})))/({ry_expr}))"
-            )
+        rx_expr = f"(max(0.01,{_build_time_expr(keyframes, 'rx', rx_default)})*{ctx.width})"
+        ry_expr = f"(max(0.01,{_build_time_expr(keyframes, 'ry', ry_default)})*{ctx.height})"
+        rot_expr = _build_time_expr(keyframes, 'rotation', rot_default)
+        cos_expr = f"cos(({rot_expr})*PI/180)"
+        sin_expr = f"sin(({rot_expr})*PI/180)"
+        q_expr = (
+            f"(st(0,{cx_expr});st(1,{cy_expr});st(2,{cos_expr});st(3,{sin_expr});"
+            f"hypot((ld(2)*(X-ld(0))+ld(3)*(Y-ld(1)))/{rx_expr},"
+            f"(-ld(3)*(X-ld(0))+ld(2)*(Y-ld(1)))/{ry_expr}))"
+        )
 
-    alpha_expr = f"if(lte({q_expr},1),0,255)" if inverted else f"if(lte({q_expr},1),255,0)"
-    steps = [
-        "format=rgba",
-        f"geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='{alpha_expr}'",
-    ]
-    if feather > 0.1:
-        steps.append(f"gblur=sigma={feather:.2f}:planes=8")
-    return ",".join(steps)
+    return _mask_wrap(f"lte({q_expr},1)", inverted, feather)
 
 
 def _build_rectangle_mask(params, ctx):
     """Rectangle / rounded-corner mask, keyframeable position/size/roundness."""
+    params = _effective_static_params(params)
     keyframes = params.get("_keyframes") or params.get("keyframes")
     has_kfs = bool(keyframes and isinstance(keyframes, list) and len(keyframes) > 1)
 
@@ -533,20 +631,13 @@ def _build_rectangle_mask(params, ctx):
     else:
         x_expr = f"(({_build_time_expr(keyframes, 'x', x_default)})*{ctx.width})"
         y_expr = f"(({_build_time_expr(keyframes, 'y', y_default)})*{ctx.height})"
-        w_expr = f"(({_build_time_expr(keyframes, 'w', w_default)})*{ctx.width})"
-        h_expr = f"(({_build_time_expr(keyframes, 'h', h_default)})*{ctx.height})"
+        w_expr = f"(max(0.01,{_build_time_expr(keyframes, 'w', w_default)})*{ctx.width})"
+        h_expr = f"(max(0.01,{_build_time_expr(keyframes, 'h', h_default)})*{ctx.height})"
         x1_expr = f"(({x_expr})+({w_expr}))"
         y1_expr = f"(({y_expr})+({h_expr}))"
         inside = f"between(X,{x_expr},{x1_expr})*between(Y,{y_expr},{y1_expr})"
 
-    alpha_expr = f"if({inside},0,255)" if inverted else f"if({inside},255,0)"
-    steps = [
-        "format=rgba",
-        f"geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='{alpha_expr}'",
-    ]
-    if feather > 0.1:
-        steps.append(f"gblur=sigma={feather:.2f}:planes=8")
-    return ",".join(steps)
+    return _mask_wrap(inside, inverted, feather)
 
 
 
@@ -698,16 +789,20 @@ _register(EffectSpec(
 #: Effects that only make sense on a track with audio.
 AUDIO_EFFECTS = frozenset({"audio_fade_in", "audio_fade_out", "gain", "speed"})
 
+MASK_EFFECTS = frozenset({
+    "freeform_mask", "polygon_mask", "ellipse_mask",
+    "rectangle_mask", "linear_mask", "split_mask", "mirror_mask",
+})
+
 #: Effects that must run after the frame is composited to final size.
-POST_EFFECTS = frozenset({"fade_in", "fade_out", "freeform_mask", "polygon_mask",
-                          "ellipse_mask", "rectangle_mask", "linear_mask", "split_mask"})
+POST_EFFECTS = frozenset({"fade_in", "fade_out"}) | MASK_EFFECTS
 
 _register(EffectSpec(
-    "freeform_mask", "Mask (freeform)", _build_freeform_mask,
+    "freeform_mask", "Mask (custom)", _build_freeform_mask,
     (
         Param("points", "Points", "points",
-              [{"x": 0.3, "y": 0.2}, {"x": 0.7, "y": 0.2}, {"x": 0.8, "y": 0.7},
-               {"x": 0.5, "y": 0.85}, {"x": 0.2, "y": 0.7}],
+              [{"x": 0.25, "y": 0.25}, {"x": 0.75, "y": 0.25},
+               {"x": 0.75, "y": 0.75}, {"x": 0.25, "y": 0.75}],
               help="keyframeable [{x,y},{x,y}] in project space, 0-1"),
         Param("feathering", "Feather", "float", 0.0, 0.0, 100.0, 1.0,
               help="soft edge width in pixels"),
@@ -731,7 +826,7 @@ _register(EffectSpec(
 ))
 
 _register(EffectSpec(
-    "ellipse_mask", "Mask (ellipse)", _build_ellipse_mask,
+    "ellipse_mask", "Mask (radial)", _build_ellipse_mask,
     (
         Param("cx", "Center X", "float", 0.5, 0.0, 1.0, 0.01),
         Param("cy", "Center Y", "float", 0.5, 0.0, 1.0, 0.01),
@@ -775,6 +870,19 @@ _register(EffectSpec(
     (
         Param("x", "Center X", "float", 0.5, 0.0, 1.0, 0.01),
         Param("y", "Center Y", "float", 0.5, 0.0, 1.0, 0.01),
+        Param("angle", "Angle", "float", 0.0, -180.0, 180.0, 1.0),
+        Param("feathering", "Feather", "float", 0.0, 0.0, 100.0, 1.0),
+        Param("inverted", "Inverted", "bool", False),
+    ),
+    "mask",
+))
+
+_register(EffectSpec(
+    "mirror_mask", "Mask (mirror)", _build_mirror_mask,
+    (
+        Param("cx", "Center X", "float", 0.5, 0.0, 1.0, 0.01),
+        Param("cy", "Center Y", "float", 0.5, 0.0, 1.0, 0.01),
+        Param("size", "Width", "float", 0.35, 0.01, 1.0, 0.01),
         Param("angle", "Angle", "float", 0.0, -180.0, 180.0, 1.0),
         Param("feathering", "Feather", "float", 0.0, 0.0, 100.0, 1.0),
         Param("inverted", "Inverted", "bool", False),
@@ -849,7 +957,7 @@ def _build_lut3d(params: dict[str, Any], ctx: EffectContext) -> str:
 _register(EffectSpec(
     "lut3d", "3D LUT (.cube)", _build_lut3d,
     (
-        Param("file", "LUT File", "color", "cinematic_warm.cube"),
+        Param("file", "LUT File", "file", "cinematic_warm.cube"),
         Param("interp", "Interpolation", "choice", "tetrahedral",
               choices=("nearest", "trilinear", "tetrahedral")),
     ),
@@ -934,10 +1042,33 @@ def _build_pitch(params: dict[str, Any], ctx: EffectContext) -> str:
         return "null"
     factor = 2.0 ** (semitones / 12.0)
     preserve_tempo = bool(params.get("preserve_tempo", True))
+
+    use_rubberband = True
+    try:
+        from .. import ffmpeg
+        use_rubberband = ffmpeg.has_filter("rubberband")
+    except Exception:
+        use_rubberband = True
+
+    if use_rubberband:
+        if preserve_tempo:
+            return f"rubberband=pitch={factor:.6f}"
+        return f"rubberband=pitch={factor:.6f}:tempo={factor:.6f}"
+
+    # Fallback when librubberband is absent: shift rate and resample, then compensate tempo
     sr = 48000
-    # Prefer rubberband if supported, else asetrate + resample + atempo
-    filter_str = f"rubberband=pitch={factor:.6f}"
-    return filter_str
+    parts = [f"asetrate={sr * factor:.2f}", f"aresample={sr}"]
+    if preserve_tempo:
+        rem = 1.0 / factor
+        while rem > 2.0:
+            parts.append("atempo=2.0")
+            rem /= 2.0
+        while rem < 0.5:
+            parts.append("atempo=0.5")
+            rem *= 2.0
+        if abs(rem - 1.0) > 1e-4:
+            parts.append(f"atempo={rem:.6f}")
+    return ",".join(parts)
 
 
 _register(EffectSpec(
@@ -979,9 +1110,12 @@ def get(name: str) -> EffectSpec:
         raise HatcutError(f"unknown effect {name!r}. Known effects: {known}") from None
 
 
-def build_all(effects: list[dict], ctx: EffectContext) -> list[str]:
-    """Turn a clip's effect list into ffmpeg filter strings, in order."""
-    filters: list[str] = []
+def build_all(effects: list[dict], ctx: EffectContext, *, media_kind: str = "all") -> list[str]:
+    """Turn a clip's effect list into ffmpeg filter strings, preserving alpha for masks."""
+    regular: list[str] = []
+    fades: list[str] = []
+    masks: list[str] = []
+
     for entry in effects or []:
         if not isinstance(entry, dict):
             continue
@@ -989,14 +1123,27 @@ def build_all(effects: list[dict], ctx: EffectContext) -> list[str]:
         if not name:
             continue
         spec = get(name)
+        if media_kind == "video" and spec.category == "audio":
+            continue
+        if media_kind == "audio" and spec.category != "audio":
+            continue
         params = spec.normalise(entry.get("params"))
         if "keyframes" in entry and isinstance(entry["keyframes"], list):
             params["_keyframes"] = entry["keyframes"]
         try:
-            filters.append(spec.builder(params, ctx))
+            built = spec.builder(params, ctx)
         except (KeyError, TypeError) as exc:
             raise HatcutError(f"effect {name!r} has bad parameters: {exc}") from exc
-    return [f for f in filters if f and f != "null"]
+        if not built or built == "null":
+            continue
+        if name in MASK_EFFECTS:
+            masks.append(built)
+        elif name in POST_EFFECTS:
+            fades.append(built)
+        else:
+            regular.append(built)
+
+    return regular + fades + masks
 
 
 def catalog() -> list[dict]:

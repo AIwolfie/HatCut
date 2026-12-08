@@ -162,6 +162,11 @@ class RenderManager:
               **overrides) -> RenderJobState:
         from ..render.pipeline import build_job, render
 
+        with self._lock:
+            if any(j.status in ("queued", "running")
+                   for j in self._jobs.values()):
+                raise HatcutError("another render is already running")
+
         with self.workspace.lock:
             timeline = self.workspace.project.timeline
             if timeline.is_empty():
@@ -462,13 +467,14 @@ class Workspace:
         with self._single_flight(key):
             if target.exists() and target.stat().st_size > 0:
                 return target
+            info = media.probe_safe(str(path))
+            seek_args = [] if (info and info.is_image) or at <= 0.0 else ["-ss", f"{max(0.0, at):.3f}"]
             args = [
                 ffmpeg.ffmpeg_path(), "-hide_banner", "-nostdin", "-y",
                 "-loglevel", "error",
-                # -ss before -i is a fast input seek; for a still it is ignored.
-                "-ss", f"{max(0.0, at):.3f}", "-i", str(path),
+                *seek_args, "-i", str(path),
                 "-frames:v", "1", "-update", "1",
-                "-vf", f"scale={THUMB_WIDTH}:-2",
+                "-vf", f"scale={THUMB_WIDTH}:-2,format=yuvj420p",
                 "-q:v", "4", str(target),
             ]
             result = _run(args, timeout=60.0)
@@ -641,17 +647,63 @@ class Workspace:
 
     def move_clips(self, moves: list[dict]) -> list[dict]:
         with self.lock:
-            updated = []
+            timeline = self.project.timeline
+            planned: list[tuple[Any, Clip, Any, float]] = []
+            moving_ids: set[str] = set()
+
             for move in moves:
                 cid = move.get("id")
                 st = move.get("start")
                 tid = move.get("track_id")
-                if cid and st is not None:
-                    try:
-                        clip = self.project.timeline.move_clip(cid, float(st), tid)
-                        updated.append(clip.to_dict())
-                    except TimelineError:
-                        pass
+                if not cid or st is None:
+                    continue
+                src_track, clip = timeline.require_clip(str(cid))
+                target_track = timeline.track(str(tid)) if tid else src_track
+                new_start = round(float(st), 6)
+                if src_track.locked:
+                    raise TimelineError(f"track {src_track.name!r} is locked")
+                if target_track.locked:
+                    raise TimelineError(f"track {target_track.name!r} is locked")
+                if new_start < 0:
+                    raise TimelineError("clips cannot start before 0")
+                if target_track.kind == "text" and clip.text is None:
+                    raise TimelineError("a text clip can only live on a text track")
+                if target_track.kind != "text" and clip.text is not None:
+                    raise TimelineError("a text clip must live on a text track")
+                planned.append((src_track, clip, target_track, new_start))
+                moving_ids.add(clip.id)
+
+            # Validate against stationary clips on target tracks and among moved siblings
+            by_target: dict[str, list[tuple[Clip, float]]] = {}
+            for _, clip, target_track, new_start in planned:
+                for other in target_track.clips:
+                    if other.id in moving_ids:
+                        continue
+                    if new_start < other.end - 1e-9 and other.start < new_start + clip.duration - 1e-9:
+                        raise TimelineError(
+                            f"that would overlap clip {other.id!r} at "
+                            f"{other.start:.2f}s on {target_track.name!r}"
+                        )
+                by_target.setdefault(target_track.id, []).append((clip, new_start))
+
+            for tid, placed in by_target.items():
+                placed.sort(key=lambda item: item[1])
+                for i in range(len(placed) - 1):
+                    c0, s0 = placed[i]
+                    c1, s1 = placed[i + 1]
+                    if s0 + c0.duration > s1 + 1e-9:
+                        raise TimelineError(
+                            f"moved clips {c0.id!r} and {c1.id!r} would overlap"
+                        )
+
+            updated = []
+            for src_track, clip, target_track, new_start in planned:
+                if target_track is not src_track:
+                    src_track.clips.remove(clip)
+                    target_track.clips.append(clip)
+                clip.start = new_start
+                updated.append(clip.to_dict())
+
             self.mark_dirty()
             return updated
 
@@ -661,8 +713,18 @@ class Workspace:
             self.mark_dirty()
             return {"left": left.id, "right": right.id}
 
-    def add_marker(self, time: float, name: str = "", color: str = "#3b82f6") -> dict:
+    def add_marker(self, time: float, name: str = "", color: str = "#3b82f6",
+                   marker_id: str | None = None) -> dict:
         with self.lock:
+            if marker_id:
+                existing = self.project.timeline.find_marker(str(marker_id))
+                if existing is not None:
+                    existing.time = round(max(0.0, float(time)), 6)
+                    existing.name = name
+                    existing.color = color
+                    self.project.timeline.markers.sort(key=lambda m: m.time)
+                    self.mark_dirty()
+                    return existing.to_dict()
             marker = self.project.timeline.add_marker(time, name=name, color=color)
             self.mark_dirty()
             return marker.to_dict()
@@ -676,9 +738,13 @@ class Workspace:
         with self.lock:
             from ..core.subtitles import parse_subtitles, cues_to_clips
             content = content_or_path
-            p = Path(content_or_path)
-            if p.is_file():
-                content = p.read_text(encoding="utf-8", errors="replace")
+            if "\n" not in content_or_path and "\r" not in content_or_path and len(content_or_path) < 1024:
+                try:
+                    p = Path(content_or_path)
+                    if p.is_file():
+                        content = p.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    pass
             cues = parse_subtitles(content)
             if not cues:
                 raise ValueError("no subtitle cues found in file or content")
@@ -735,6 +801,8 @@ class Workspace:
                         patch[key]))
             if "name" in patch and patch["name"]:
                 self.project.name = str(patch["name"])
+            if "description" in patch and patch["description"] is not None:
+                self.project.description = str(patch["description"])
             self.mark_dirty()
 
     def set_track_flag(self, track_id: str, flag: str, value: Any) -> None:
@@ -1001,6 +1069,7 @@ class Handler(BaseHTTPRequestHandler):
                 float(body.get("time", 0.0)),
                 name=str(body.get("name", "")),
                 color=str(body.get("color", "#3b82f6")),
+                marker_id=body.get("id"),
             )
             self._json({"marker": marker, "state": workspace.snapshot()}, 201)
             return

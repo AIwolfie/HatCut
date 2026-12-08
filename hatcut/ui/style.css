@@ -307,7 +307,7 @@ h4 { font-size: 13px; font-weight: 600; margin: 0; }
 
 .workspace {
   display: grid;
-  grid-template-columns: 260px minmax(0, 1fr) 300px;
+  grid-template-columns: minmax(175px, 245px) minmax(260px, 1fr) minmax(245px, 300px);
   gap: 1px;
   background: var(--line);
   min-height: 0;
@@ -1131,6 +1131,14 @@ h4 { font-size: 13px; font-weight: 600; margin: 0; }
 
 /* ------------------------------------------------------------- mask UI */
 
+.stage-mask-defs {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
 .stage-mask-overlay {
   position: absolute;
   top: 0; left: 0;
@@ -1139,26 +1147,297 @@ h4 { font-size: 13px; font-weight: 600; margin: 0; }
   z-index: 100;
 }
 .stage-mask-overlay.interactive { pointer-events: auto; }
-.stage-mask-handle {
-  fill: var(--accent);
-  stroke: #ffffff;
-  stroke-width: 0.8;
-  pointer-events: auto;
-  transition: transform 0.1s ease;
-}
-.stage-mask-handle:hover { fill: var(--warn); }
-.stage-mask-path {
-  fill: rgba(99, 102, 241, 0.15);
-  stroke: var(--accent);
-  stroke-width: 0.9;
-  stroke-dasharray: 3 2;
+.stage-mask-bounds {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.55);
+  stroke-width: 1.5;
+  stroke-dasharray: 5 4;
   pointer-events: none;
+}
+.stage-mask-path {
+  fill: rgba(250, 204, 21, 0.06);
+  stroke: #facc15;
+  stroke-width: 2.2;
+  pointer-events: none;
+  filter: drop-shadow(0 0 3px rgba(0, 0, 0, 0.75));
 }
 .stage-mask-line {
-  stroke: var(--accent);
-  stroke-width: 0.9;
-  stroke-dasharray: 3 2;
+  stroke: #facc15;
+  stroke-width: 2.2;
+  stroke-dasharray: 6 4;
   pointer-events: none;
+  filter: drop-shadow(0 0 3px rgba(0, 0, 0, 0.75));
+}
+.stage-mask-line.solid {
+  stroke-dasharray: none;
+}
+.stage-mask-handle {
+  fill: #ffffff;
+  stroke: rgba(10, 12, 20, 0.85);
+  stroke-width: 1.8;
+  pointer-events: auto;
+  transition: fill 0.1s ease, r 0.1s ease;
+}
+.stage-mask-handle:hover {
+  fill: #fde047;
+}
+.stage-mask-handle.active {
+  fill: #f59e0b;
+  stroke: #ffffff;
+  stroke-width: 2.4;
+  filter: drop-shadow(0 0 5px rgba(250, 204, 21, 0.8));
+}
+.stage-mask-handle.rot-handle {
+  fill: #38bdf8;
+  stroke: #090a0f;
+}
+.stage-mask-label {
+  fill: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  font-family: ui-monospace, Menlo, monospace;
+  text-anchor: middle;
+  dominant-baseline: middle;
+  pointer-events: none;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.95));
+}
+
+/* Visual Mask Studio Cards (Screenshot 2) */
+.mask-preset-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.mask-preset-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 9px 4px;
+  border-radius: var(--radius);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  color: var(--ink-dim);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  transition: all 0.15s ease;
+  position: relative;
+}
+.mask-preset-btn:hover {
+  background: var(--raised);
+  color: var(--ink);
+  border-color: var(--line-bright);
+}
+.mask-preset-btn.active {
+  background: rgba(250, 204, 21, 0.12);
+  border-color: #facc15;
+  color: #fef08a;
+  box-shadow: 0 0 10px rgba(250, 204, 21, 0.22);
+}
+.mask-preset-btn svg {
+  width: 22px;
+  height: 22px;
+  stroke: currentColor;
+  fill: none;
+}
+
+.mask-action-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  margin-bottom: 10px;
+}
+.mask-invert-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--raised);
+  border: 1px solid var(--line);
+  color: var(--ink-dim);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  transition: all 0.12s ease;
+}
+.mask-invert-btn:hover {
+  color: var(--ink);
+  border-color: var(--line-bright);
+}
+.mask-invert-btn.active {
+  background: rgba(250, 204, 21, 0.18);
+  border-color: #facc15;
+  color: #fde047;
+}
+
+/* Custom Mask Anchor Point Stepper & Ruler Sliders (Screenshot 3) */
+.mask-anchor-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 4px 6px;
+  margin-bottom: 10px;
+}
+.mask-anchor-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #fef08a;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.mask-anchor-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #f59e0b;
+  border: 1.5px solid #ffffff;
+}
+
+.ruler-coord-row {
+  display: grid;
+  grid-template-columns: 16px 1fr 56px;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 9px;
+}
+.ruler-axis-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ink-dim);
+  text-align: center;
+}
+.ruler-slider-wrap {
+  position: relative;
+  height: 22px;
+  display: flex;
+  align-items: center;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 0 4px;
+  overflow: hidden;
+}
+.ruler-ticks {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image: repeating-linear-gradient(
+    to right,
+    rgba(255, 255, 255, 0.22) 0,
+    rgba(255, 255, 255, 0.22) 1px,
+    transparent 1px,
+    transparent 8px
+  );
+  background-position: center;
+  mask-image: linear-gradient(to bottom, transparent 22%, black 22%, black 78%, transparent 78%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 22%, black 22%, black 78%, transparent 78%);
+}
+.ruler-center-mark {
+  position: absolute;
+  left: 50%;
+  top: 2px;
+  bottom: 2px;
+  width: 2px;
+  margin-left: -1px;
+  background: #facc15;
+  pointer-events: none;
+  opacity: 0.7;
+}
+.ruler-slider {
+  position: relative;
+  z-index: 2;
+  width: 100%;
+  margin: 0;
+  appearance: none;
+  -webkit-appearance: none;
+  background: transparent;
+  cursor: ew-resize;
+}
+.ruler-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 6px;
+  height: 16px;
+  border-radius: 2px;
+  background: #ffffff;
+  border: 1px solid #f59e0b;
+  box-shadow: 0 0 6px rgba(250, 204, 21, 0.8);
+  cursor: ew-resize;
+}
+.ruler-slider::-moz-range-thumb {
+  width: 6px;
+  height: 16px;
+  border-radius: 2px;
+  background: #ffffff;
+  border: 1px solid #f59e0b;
+  cursor: ew-resize;
+}
+.ruler-num-input {
+  width: 100%;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  border-radius: var(--radius-sm);
+  padding: 3px 5px;
+  font: 11px ui-monospace, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.ruler-num-input:focus {
+  outline: none;
+  border-color: #facc15;
+}
+
+.mask-actions {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin: 6px 0;
+}
+.mask-points-list {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 4px 6px;
+  max-height: 115px;
+  overflow-y: auto;
+  font-size: 11px;
+}
+.mask-pt-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 3px 5px;
+  border-radius: 3px;
+  cursor: pointer;
+}
+.mask-pt-row:hover {
+  background: var(--raised);
+}
+.mask-pt-row.active {
+  background: rgba(250, 204, 21, 0.14);
+  color: #fef08a;
+}
+
+#panel-inspector .insp-section.mask-flash {
+  animation: mask-pulse 0.8s ease-out;
+}
+@keyframes mask-pulse {
+  0% { box-shadow: inset 0 0 0 2px #facc15; background: rgba(250, 204, 21, 0.08); }
+  100% { box-shadow: inset 0 0 0 0 transparent; background: transparent; }
 }
 
 /* Keyframes UI */
@@ -1186,7 +1465,8 @@ h4 { font-size: 13px; font-weight: 600; margin: 0; }
   border-radius: 1px;
 }
 .kf-diamond.active {
-  background: var(--warn);
+  background: #facc15;
+  box-shadow: 0 0 6px rgba(250, 204, 21, 0.8);
 }
 .keyframes-list {
   display: flex;

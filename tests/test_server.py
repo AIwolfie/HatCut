@@ -33,6 +33,13 @@ class TestServerWorkspace:
         peaks = workspace.peaks(str(still))
         assert peaks == []
 
+    def test_thumbnail_on_still_png(self, tmp_path: Path, still):
+        project = Project.new("test_still_thumb")
+        workspace = Workspace(project, cache_root=tmp_path / "cache")
+
+        thumb = workspace.thumbnail(str(still), at=0.5)
+        assert thumb.is_file() and thumb.stat().st_size > 0
+
     def test_restore_snapshot(self, tmp_path: Path, wide):
         project = Project.new("orig")
         workspace = Workspace(project, cache_root=tmp_path / "cache")
@@ -72,3 +79,86 @@ class TestServerWorkspace:
         assert d["download_url"] == "/api/render/job_123/download"
         assert d["output_absolute"] == str(out_file.resolve())
         assert d["size_bytes"] == 1024
+
+    def test_move_clips_atomic_adjacent_shift_and_rollback(self, tmp_path: Path):
+        from hatcut.core.errors import TimelineError
+        from hatcut.core.timeline import Clip
+
+        project = Project.new("batch_move")
+        ws = Workspace(project, autosave=False, cache_root=tmp_path / "cache")
+        t = project.timeline.ensure_track("video")
+        c1 = Clip(start=0.0, duration=2.0, source="a.mp4")
+        c2 = Clip(start=2.0, duration=2.0, source="b.mp4")
+        c3 = Clip(start=6.0, duration=2.0, source="c.mp4")
+        t.clips.extend([c1, c2, c3])
+
+        # Adjacent forward shift would collide if moved one by one without batch validation
+        ws.move_clips([
+            {"id": c1.id, "start": 1.0},
+            {"id": c2.id, "start": 3.0},
+        ])
+        assert c1.start == 1.0
+        assert c2.start == 3.0
+
+        # Invalid collision against stationary c3 rolls back cleanly (neither moves)
+        with pytest.raises(TimelineError, match="overlap"):
+            ws.move_clips([
+                {"id": c1.id, "start": 2.0},
+                {"id": c2.id, "start": 4.5},
+            ])
+        assert c1.start == 1.0
+        assert c2.start == 3.0
+
+    def test_marker_update_in_place_no_duplicate(self, tmp_path: Path):
+        project = Project.new("markers")
+        ws = Workspace(project, autosave=False, cache_root=tmp_path / "cache")
+        created = ws.add_marker(2.5, name="Drop", color="#3b82f6")
+        updated = ws.add_marker(2.5, name="Revised Drop", color="#ef4444", marker_id=created["id"])
+        assert updated["id"] == created["id"]
+        assert len(project.timeline.markers) == 1
+        assert project.timeline.markers[0].name == "Revised Drop"
+
+    def test_overlapping_long_srt_import_clamped_and_valid(self, tmp_path: Path):
+        project = Project.new("subs")
+        ws = Workspace(project, autosave=False, cache_root=tmp_path / "cache")
+        blocks = []
+        for idx in range(1, 15):
+            # Intentionally overlapping end > next start and longer than MAX_PATH
+            start_s = idx - 1
+            end_s = start_s + 2
+            blocks.append(
+                f"{idx}\n00:00:{start_s:02d},000 --> 00:00:{end_s:02d},000\n"
+                f"Subtitle cue line number {idx} with long content\n"
+            )
+        srt_text = "\n".join(blocks)
+        assert len(srt_text) > 300
+        track = ws.import_subtitles(srt_text, track_name="OverlapSubs")
+        assert len(track["clips"]) == 14
+        assert project.timeline.validate() == []
+
+    def test_settings_updates_description(self, tmp_path: Path):
+        project = Project.new("settings_desc")
+        ws = Workspace(project, autosave=False, cache_root=tmp_path / "cache")
+        ws.set_timeline_settings({"width": 1280, "height": 720, "description": "Revised cut"})
+        assert project.description == "Revised cut"
+
+    def test_audio_only_import_appends_and_respects_audio_track_id(self, tmp_path: Path):
+        from hatcut import ffmpeg
+        import subprocess
+
+        audio_file = tmp_path / "tone.wav"
+        subprocess.run(
+            [ffmpeg.ffmpeg_path(), "-y", "-f", "lavfi", "-i", "sine=f=440:d=1.0", str(audio_file)],
+            check=True, capture_output=True,
+        )
+        project = Project.new("audio_import")
+        a1 = project.timeline.add_track("audio", "A1")
+        a2 = project.timeline.add_track("audio", "A2")
+
+        _, c1 = project.add_media(audio_file)
+        _, c2 = project.add_media(audio_file)
+        _, c3 = project.add_media(audio_file, track_id=a2.id)
+
+        assert c1.start == pytest.approx(0.0)
+        assert c2.start == pytest.approx(1.0)
+        assert c3 in a2.clips and c3 not in a1.clips

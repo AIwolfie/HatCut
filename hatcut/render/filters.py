@@ -165,14 +165,16 @@ def transform_filters(clip: Clip, ctx: RenderContext) -> list[str]:
         has_op = any(float(k.get("opacity", 1.0)) < 0.999 for k in kfs)
         if has_op:
             op_expr = _build_kf_expr(kfs, "opacity", t.opacity, time_var="T")
+            premult = ",premultiply=inplace=1" if ctx.pix_fmt != "rgba" else ""
             steps.append(
                 f"format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':"
-                f"a='255*max(0,min(1,{op_expr}))',format={ctx.pix_fmt}"
+                f"a='alpha(X,Y)*max(0,min(1,{op_expr}))'{premult},format={ctx.pix_fmt}"
             )
         elif t.opacity < 1.0:
+            premult = ",premultiply=inplace=1" if ctx.pix_fmt != "rgba" else ""
             steps.append(
-                f"format=rgba,colorchannelmixer=aa={max(0.0, t.opacity):.4g},"
-                f"format={ctx.pix_fmt}"
+                f"format=rgba,colorchannelmixer=aa={max(0.0, t.opacity):.4g}"
+                f"{premult},format={ctx.pix_fmt}"
             )
 
         return steps
@@ -188,29 +190,33 @@ def transform_filters(clip: Clip, ctx: RenderContext) -> list[str]:
             f"oh=roth({radians:.6g}):c={transparent}"
         )
 
-    if steps:
+    if steps or abs(t.x) > 1e-9 or abs(t.y) > 1e-9:
+        sx = int(round(t.x))
+        sy = int(round(t.y))
+        pw_margin = abs(sx)
+        ph_margin = abs(sy)
         steps.append(
-            f"crop=w='min(iw,{ctx.width})':h='min(ih,{ctx.height})':"
-            f"x='(iw-min(iw,{ctx.width}))/2':y='(ih-min(ih,{ctx.height}))/2'"
+            f"pad=w='max(iw,{ctx.width})+{2 * pw_margin}':"
+            f"h='max(ih,{ctx.height})+{2 * ph_margin}':"
+            f"x='(ow-iw)/2+({sx})':y='(oh-ih)/2+({sy})':color={transparent}"
         )
-        x_off = t.x
-        y_off = t.y
         steps.append(
-            f"pad={ctx.width}:{ctx.height}:"
-            f"max(0\\,(ow-iw)/2+{x_off}):max(0\\,(oh-ih)/2+{y_off}):"
-            f"color={transparent}"
+            f"crop=w={ctx.width}:h={ctx.height}:"
+            f"x='(iw-{ctx.width})/2':y='(ih-{ctx.height})/2'"
         )
 
     if t.opacity < 1.0:
+        premult = ",premultiply=inplace=1" if ctx.pix_fmt != "rgba" else ""
         steps.append(
-            f"format=rgba,colorchannelmixer=aa={max(0.0, t.opacity):.4g},"
-            f"format={ctx.pix_fmt}"
+            f"format=rgba,colorchannelmixer=aa={max(0.0, t.opacity):.4g}"
+            f"{premult},format={ctx.pix_fmt}"
         )
 
     return steps
 
 
-def video_chain(clip: Clip, ctx: RenderContext, *, is_image: bool = False) -> list[str]:
+def video_chain(clip: Clip, ctx: RenderContext, *, is_image: bool = False,
+                pre_sought: bool = False) -> list[str]:
     """The full video filter chain for one clip.
 
     Order matters: trim, then retime, then geometry, then look, then fades.
@@ -219,11 +225,12 @@ def video_chain(clip: Clip, ctx: RenderContext, *, is_image: bool = False) -> li
     """
     steps: list[str] = []
 
-    # Trim in the filter graph. The graph is built on top of input-level
-    # fast-seek, so this only has to shave the sub-second remainder.
     if is_image:
         # A still has no timeline of its own; hold it for the clip duration.
         steps.append(f"trim=duration={clip.duration:.6f}")
+    elif pre_sought:
+        # Input was already sought with `-ss in_point`, which resets PTS to 0.
+        steps.append(f"trim=start=0:duration={clip.source_span:.6f}")
     else:
         steps.append(
             f"trim=start={clip.in_point:.6f}:"
@@ -246,7 +253,13 @@ def video_chain(clip: Clip, ctx: RenderContext, *, is_image: bool = False) -> li
         duration=clip.duration, fps=ctx.fps,
         width=ctx.width, height=ctx.height, has_audio=False,
     )
-    steps.extend(build_effects(clip.effects, effect_ctx))
+    effect_steps = build_effects(clip.effects, effect_ctx, media_kind="video")
+    steps.extend(effect_steps)
+
+    # Premultiply RGBA over black before dropping alpha on opaque base tracks,
+    # otherwise masks, chroma keys, and alpha fades on Track V1 lose their cutouts.
+    if ctx.pix_fmt != "rgba" and any("format=rgba" in s for s in effect_steps):
+        steps.append("premultiply=inplace=1")
 
     # Re-pin geometry last. The transform stage uses crop, which silently
     # rewrites the sample aspect ratio to preserve display geometry, and both
@@ -256,7 +269,8 @@ def video_chain(clip: Clip, ctx: RenderContext, *, is_image: bool = False) -> li
     return steps
 
 
-def audio_chain(clip: Clip, ctx: RenderContext, *, silent: bool = False) -> list[str]:
+def audio_chain(clip: Clip, ctx: RenderContext, *, silent: bool = False,
+                pre_sought: bool = False) -> list[str]:
     """The full audio filter chain for one clip.
 
     ``silent`` generates silence instead of reading a source, which is how a
@@ -267,6 +281,8 @@ def audio_chain(clip: Clip, ctx: RenderContext, *, silent: bool = False) -> list
     if silent:
         # anullsrc is infinite; cut it to the clip's timeline length.
         steps.append(f"atrim=duration={clip.duration:.6f}")
+    elif pre_sought:
+        steps.append(f"atrim=start=0:duration={clip.source_span:.6f}")
     else:
         steps.append(
             f"atrim=start={clip.in_point:.6f}:"
@@ -285,7 +301,7 @@ def audio_chain(clip: Clip, ctx: RenderContext, *, silent: bool = False) -> list
         duration=clip.duration, fps=ctx.fps,
         width=ctx.width, height=ctx.height, has_audio=True,
     )
-    steps.extend(build_effects(clip.effects, effect_ctx))
+    steps.extend(build_effects(clip.effects, effect_ctx, media_kind="audio"))
 
     if abs(clip.volume - 1.0) > 1e-9:
         steps.append(f"volume={max(0.0, clip.volume):.6g}")

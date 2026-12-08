@@ -516,8 +516,8 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("files", nargs="+")
     add.add_argument("--start", type=float, default=None,
                      help="timeline position for the first clip (default: append)")
-    add.add_argument("--append", action="store_true", default=True,
-                     help="place each file after existing content (default)")
+    add.add_argument("--append", action="store_true", default=False,
+                     help="place each file after existing content (default when --start is omitted)")
     add.add_argument("--at", dest="start", type=float,
                      help="alias for --start")
     add.add_argument("--in", dest="in_point", type=float, default=0.0,
