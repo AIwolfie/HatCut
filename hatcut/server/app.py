@@ -57,6 +57,17 @@ CACHE_ROOT = Path(os.environ.get("HATCUT_CACHE") or
 PROXY_HEIGHT = 480
 THUMB_WIDTH = 240
 
+#: Standard social and cinema aspect ratio presets.
+ASPECT_RATIO_PRESETS: dict[str, tuple[int, int]] = {
+    "9:16": (1080, 1920),
+    "1:1": (1080, 1080),
+    "16:9": (1920, 1080),
+    "4:5": (1080, 1350),
+    "2:3": (1080, 1620),
+    "4:3": (1440, 1080),
+    "21:9": (2560, 1080),
+}
+
 
 def _run(args: list[str], timeout: float = 300.0) -> subprocess.CompletedProcess:
     return subprocess.run(
@@ -283,6 +294,38 @@ class Workspace:
 
     # -- serialised state ------------------------------------------------
 
+    def original_resolution(self) -> dict[str, int] | None:
+        """Resolve even-aligned dimensions from the primary video/image clip or cache."""
+        with self.lock:
+            candidates: list[dict] = []
+            for track in self.project.timeline.tracks_of("video"):
+                for clip in track.sorted_clips():
+                    if clip.source:
+                        info = self.project.media_cache.get(clip.source)
+                        if info is None:
+                            probed = media.probe_safe(clip.source)
+                            if probed is not None:
+                                info = probed.to_dict()
+                                self.project.media_cache[str(probed.path)] = info
+                        if isinstance(info, dict):
+                            candidates.append(info)
+            for info in self.project.media_cache.values():
+                if isinstance(info, dict):
+                    candidates.append(info)
+
+            for info in candidates:
+                w = int(info.get("width") or 0)
+                h = int(info.get("height") or 0)
+                if w <= 0 or h <= 0:
+                    continue
+                rot = abs(int(float(info.get("rotation") or 0))) % 360
+                if rot in (90, 270):
+                    w, h = h, w
+                w = max(16, w - (w % 2))
+                h = max(16, h - (h % 2))
+                return {"width": w, "height": h}
+            return None
+
     def snapshot(self) -> dict:
         with self.lock:
             timeline = self.project.timeline
@@ -297,6 +340,11 @@ class Workspace:
                 "export_dir": str(self.export_dir),
                 "timeline": timeline.to_dict(),
                 "duration": timeline.duration,
+                "original_resolution": self.original_resolution(),
+                "aspect_presets": [
+                    {"id": key, "width": dims[0], "height": dims[1]}
+                    for key, dims in ASPECT_RATIO_PRESETS.items()
+                ],
                 "problems": self.project.validate(),
                 "missing_media": self.project.missing_media(),
                 # The bin shows probed-but-unplaced media too, and the timeline
@@ -795,10 +843,28 @@ class Workspace:
     def set_timeline_settings(self, patch: dict) -> None:
         with self.lock:
             timeline = self.project.timeline
+            aspect_req = str(patch.get("aspect_ratio") or patch.get("aspect_mode") or "").strip().lower()
+            if aspect_req == "original":
+                orig = self.original_resolution()
+                if orig:
+                    timeline.width = orig["width"]
+                    timeline.height = orig["height"]
+                timeline.aspect_mode = "original"
+            elif aspect_req in ASPECT_RATIO_PRESETS:
+                w, h = ASPECT_RATIO_PRESETS[aspect_req]
+                timeline.width = w
+                timeline.height = h
+                timeline.aspect_mode = aspect_req
+
             for key in ("width", "height", "fps", "sample_rate"):
                 if key in patch and patch[key] is not None:
                     setattr(timeline, key, type(getattr(timeline, key))(
                         patch[key]))
+            if "width" in patch or "height" in patch:
+                if not aspect_req and "aspect_mode" not in patch:
+                    timeline.aspect_mode = ""
+            if "aspect_mode" in patch and not aspect_req:
+                timeline.aspect_mode = str(patch["aspect_mode"] or "")
             if "name" in patch and patch["name"]:
                 self.project.name = str(patch["name"])
             if "description" in patch and patch["description"] is not None:

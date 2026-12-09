@@ -39,7 +39,7 @@ class MediaInfo:
         return self.path.name
 
     def to_dict(self) -> dict:
-        return {
+        data = {
             "path": str(self.path),
             "name": self.path.name,
             "duration": self.duration,
@@ -56,6 +56,9 @@ class MediaInfo:
             "container": self.container,
             "is_image": self.is_image,
         }
+        if self.rotation:
+            data["rotation"] = self.rotation
+        return data
 
 
 def _parse_fraction(value: str | None) -> float:

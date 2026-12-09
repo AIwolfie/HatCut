@@ -85,6 +85,13 @@ def _register(preset: Preset) -> Preset:
 
 
 _register(Preset(
+    "match-project", "Match Canvas Ratio (H.264)", "mp4",
+    "Matches the project's exact canvas aspect ratio and resolution (Original, 9:16, 4:5, 2:3, 1:1, 16:9).",
+    codec="h264", width=None, height=None, crf=20,
+    extra=("-movflags", "+faststart", "-pix_fmt", "yuv420p"),
+))
+
+_register(Preset(
     "web-1080p", "Web 1080p (H.264)", "mp4",
     "The safe default. H.264 High profile, broadly compatible.",
     codec="h264", width=1920, height=1080, crf=20,

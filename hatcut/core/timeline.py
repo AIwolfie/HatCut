@@ -367,6 +367,7 @@ class Timeline:
     height: int = 1080
     fps: float = 30.0
     sample_rate: int = 48000
+    aspect_mode: str = ""
 
     # -- markers ---------------------------------------------------------
 
@@ -763,13 +764,16 @@ class Timeline:
     # -- serialisation ---------------------------------------------------
 
     def to_dict(self) -> dict:
+        settings: dict[str, Any] = {
+            "width": self.width,
+            "height": self.height,
+            "fps": self.fps,
+            "sample_rate": self.sample_rate,
+        }
+        if self.aspect_mode:
+            settings["aspect_mode"] = self.aspect_mode
         return {
-            "settings": {
-                "width": self.width,
-                "height": self.height,
-                "fps": self.fps,
-                "sample_rate": self.sample_rate,
-            },
+            "settings": settings,
             "tracks": [t.to_dict() for t in self.tracks],
             "markers": [m.to_dict() for m in self.markers],
         }
@@ -782,6 +786,7 @@ class Timeline:
             height=int(settings.get("height", 1080)),
             fps=float(settings.get("fps", 30.0)),
             sample_rate=int(settings.get("sample_rate", 48000)),
+            aspect_mode=str(settings.get("aspect_mode", "")),
             tracks=[Track.from_dict(t) for t in data.get("tracks") or []],
             markers=[Marker.from_dict(m) for m in data.get("markers") or []],
         )

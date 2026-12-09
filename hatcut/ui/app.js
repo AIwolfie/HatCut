@@ -797,8 +797,9 @@ function updateMaskOverlay(clipTime = 0) {
       });
       if (pts.length <= 26) {
         const lbl = document.createElementNS(SVG_NS, 'text');
+        const placeBelow = vy < 24 || (pt.y > 0.55 && vy + 18 < stageH);
         lbl.setAttribute('x', vx);
-        lbl.setAttribute('y', vy < 24 ? vy + 16 : vy - 14);
+        lbl.setAttribute('y', placeBelow ? vy + 16 : vy - 14);
         lbl.className.baseVal = 'stage-mask-label';
         lbl.textContent = String.fromCharCode(65 + idx);
         svg.appendChild(lbl);
@@ -1248,7 +1249,9 @@ function tick() {
 function setPlaying(value) {
   if (state.playing === value) return;
   state.playing = value;
-  $('btn-play').innerHTML = value ? '&#10074;&#10074;' : '&#9654;';
+  $('btn-play').innerHTML = value
+    ? '<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>'
+    : '<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>';
   if (value) {
     stage.clock = performance.now();
     stage.raf = requestAnimationFrame(tick);
@@ -1279,7 +1282,7 @@ function syncInspectorMaskPlayhead(t) {
     if (diamond) diamond.classList.toggle('active', isAtKf);
     const kfBtn = $('btn-kf-toggle');
     if (kfBtn) {
-      kfBtn.textContent = isAtKf ? '◆ Remove Keyframe' : '◇ Add Keyframe';
+      kfBtn.textContent = isAtKf ? 'Remove' : '+ Keyframe';
       kfBtn.classList.toggle('active', isAtKf);
     }
     document.querySelectorAll('[data-kf-time]').forEach((el) => {
@@ -1310,6 +1313,35 @@ function paintPlayhead() {
 
 // ----------------------------------------------------------------- render
 
+function currentAspectLabel(data) {
+  if (!data || !data.timeline || !data.timeline.settings) return '16:9';
+  const s = data.timeline.settings;
+  const mode = (s.aspect_mode || '').toLowerCase();
+  if (mode === 'original') return 'Original';
+  if (mode) return s.aspect_mode;
+  const w = s.width || 1920;
+  const h = s.height || 1080;
+  const orig = data.original_resolution;
+  if (orig && orig.width === w && orig.height === h && !(w === 1920 && h === 1080)) {
+    return 'Original';
+  }
+  const known = [
+    ['9:16', 9 / 16],
+    ['1:1', 1],
+    ['16:9', 16 / 9],
+    ['4:5', 4 / 5],
+    ['2:3', 2 / 3],
+    ['4:3', 4 / 3],
+    ['21:9', 21 / 9],
+  ];
+  const ratio = w / h;
+  const hit = known.find(([, r]) => Math.abs(ratio - r) < 0.025);
+  if (hit) return hit[0];
+  const gcd = (a, b) => (b ? gcd(b, a % b) : a);
+  const g = gcd(w, h);
+  return `${Math.round(w / g)}:${Math.round(h / g)}`;
+}
+
 function render() {
   const data = state.data;
   if (!data) return;
@@ -1317,6 +1349,7 @@ function render() {
   $('project-name').value = data.name;
   $('dirty-dot').classList.toggle('on', !!data.dirty);
   $('stage-res').textContent = `${data.timeline.settings.width}×${data.timeline.settings.height}`;
+  if ($('stage-ratio-label')) $('stage-ratio-label').textContent = currentAspectLabel(data);
   $('stage-fps').textContent = `${data.timeline.settings.fps}fps`;
   $('timeline-duration').textContent = timecode(data.duration);
 
@@ -1420,15 +1453,21 @@ function renderTimeline() {
   labels.innerHTML = '<div class="ruler-spacer"></div>' + data.timeline.tracks.map((track) => {
     const kindClass = track.kind === 'video' ? 'video' : (track.kind === 'audio' ? 'audio' : 'text');
     const badgeText = (track.name || track.id).toUpperCase();
+    const muteSvg = track.muted
+      ? '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>'
+      : '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>';
+    const lockSvg = track.locked
+      ? '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>'
+      : '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>';
     return `
-    <div class="track-label" data-track="${esc(track.id)}">
+    <div class="track-label" data-track="${esc(track.id)}" data-kind="${esc(kindClass)}">
       <div class="track-info">
         <span class="track-pill ${kindClass}">${esc(badgeText)}</span>
       </div>
       <div class="tools">
         ${track.kind === 'audio' ? `
-          <button class="track-duck-btn ${track.ducking ? 'active' : ''}" data-flag="ducking" data-track="${esc(track.id)}" title="Auto-Ducking: duck music volume when dialogue speaks">🦆 Duck</button>
-          <button class="icon-btn ${track.muted ? 'active' : ''}" data-flag="muted" data-track="${esc(track.id)}" title="${track.muted ? 'Unmute' : 'Mute'}">${track.muted ? '🔇' : '🔊'}</button>
+          <button class="track-duck-btn ${track.ducking ? 'active' : ''}" data-flag="ducking" data-track="${esc(track.id)}" title="Auto-Ducking: duck music volume when dialogue speaks">DUCK</button>
+          <button class="icon-btn ${track.muted ? 'active' : ''}" data-flag="muted" data-track="${esc(track.id)}" title="${track.muted ? 'Unmute' : 'Mute'}">${muteSvg}</button>
         ` : ''}
         ${track.kind === 'video' ? `
           <select class="track-blend-select" data-track-blend="${esc(track.id)}" title="Track blend mode">
@@ -1436,7 +1475,7 @@ function renderTimeline() {
               `<option value="${m}"${(track.blend_mode || 'normal') === m ? ' selected' : ''}>${m}</option>`).join('')}
           </select>
         ` : ''}
-        <button class="icon-btn ${track.locked ? 'active' : ''}" data-flag="locked" data-track="${esc(track.id)}" title="${track.locked ? 'Unlock track' : 'Lock track'}">${track.locked ? '🔒' : '🔓'}</button>
+        <button class="icon-btn ${track.locked ? 'active' : ''}" data-flag="locked" data-track="${esc(track.id)}" title="${track.locked ? 'Unlock track' : 'Lock track'}">${lockSvg}</button>
         <button class="icon-btn" data-remove-track="${esc(track.id)}" title="Delete track">&times;</button>
       </div>
     </div>`;
@@ -2071,7 +2110,18 @@ function renderInspector() {
 
   if (!found) {
     title.textContent = 'Inspector';
-    body.innerHTML = '<p class="dim pad">Select a clip to edit its properties.</p>';
+    body.innerHTML = `
+      <div class="inspector-placeholder">
+        <svg class="empty-icon" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="4" y1="21" x2="4" y2="14"></line>
+          <line x1="4" y1="10" x2="4" y2="3"></line>
+          <line x1="12" y1="21" x2="12" y2="12"></line>
+          <line x1="12" y1="8" x2="12" y2="3"></line>
+          <line x1="20" y1="21" x2="20" y2="16"></line>
+          <line x1="20" y1="12" x2="20" y2="3"></line>
+        </svg>
+        <p>Select a clip on the timeline to edit transforms, masks, color grading, and audio.</p>
+      </div>`;
     return;
   }
 
@@ -2305,7 +2355,7 @@ function renderInspector() {
     html += `
       <div class="insp-section" id="mask-studio-section">
         <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
-          <h3 style="margin:0;">◐ Mask</h3>
+          <h3 style="margin:0;">Mask</h3>
           ${maskType !== 'none' ? `<span class="chip tiny">${esc((presetCards.find((c) => c.id === maskType) || {}).label || maskType)}</span>` : ''}
         </div>
         <div class="mask-preset-grid">
@@ -2459,7 +2509,7 @@ function renderInspector() {
           </div>
           <div class="kf-actions">
             <button type="button" class="btn tiny ${isAtKf ? 'active' : ''}" id="btn-kf-toggle" title="${isAtKf ? 'Remove keyframe at playhead' : 'Add keyframe at playhead'}">
-              ${isAtKf ? '◆ Remove Keyframe' : '◇ Add Keyframe'}
+              ${isAtKf ? 'Remove' : '+ Keyframe'}
             </button>
           </div>
         </div>`;
@@ -3046,10 +3096,12 @@ function renderBrowseList() {
   const entries = (listing.entries || []).filter((e) =>
     !filter || e.name.toLowerCase().includes(filter));
 
+  const dirSvg = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>';
+  const clipSvg = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><polygon points="10 9 15 12 10 15 10 9"/></svg>';
   $('browse-list').innerHTML = entries.length ? entries.map((entry) => `
     <div class="browse-row${state.picking.has(entry.path) ? ' picked' : ''}"
          data-path="${esc(entry.path)}" data-kind="${esc(entry.kind)}">
-      <span class="icon">${entry.kind === 'dir' ? '&#128193;' : '&#127916;'}</span>
+      <span class="icon">${entry.kind === 'dir' ? dirSvg : clipSvg}</span>
       <span class="name">${esc(entry.name)}</span>
       <span class="size">${entry.kind === 'media' ? bytes(entry.size_bytes) : ''}</span>
     </div>`).join('') : '<p class="dim pad">Nothing here.</p>';
@@ -3109,7 +3161,19 @@ async function openExport() {
   const presetsList = (state.data && state.data.presets) || [];
   select.innerHTML = presetsList.map((p) =>
     `<option value="${esc(p.name)}">${esc(p.label)}</option>`).join('');
-  if (presetsList.some((p) => p.name === 'web-1080p')) {
+  const s = (state.data && state.data.timeline && state.data.timeline.settings) || {};
+  const pw = s.width || 1920;
+  const ph = s.height || 1080;
+  let preferred = 'web-1080p';
+  if (pw === 1280 && ph === 720) preferred = 'web-720p';
+  else if (pw === 1080 && ph === 1920) preferred = 'vertical-1080';
+  else if (pw === 1080 && ph === 1080) preferred = 'square-1080';
+  else if (!(pw === 1920 && ph === 1080) && presetsList.some((p) => p.name === 'match-project')) {
+    preferred = 'match-project';
+  }
+  if (presetsList.some((p) => p.name === preferred)) {
+    select.value = preferred;
+  } else if (presetsList.some((p) => p.name === 'web-1080p')) {
     select.value = 'web-1080p';
   } else if (select.options.length > 0) {
     select.value = select.options[0].value;
@@ -3536,6 +3600,8 @@ function bind() {
     }).catch((error) => toast(error.message, 'bad'));
   });
 
+  initAspectSettings();
+
   document.addEventListener('keydown', (event) => {
     if (event.target.matches('input, textarea, select')) return;
     if ((event.ctrlKey || event.metaKey) && !event.altKey) {
@@ -3557,6 +3623,11 @@ function bind() {
     }
     if (event.code === 'Space') { event.preventDefault(); setPlaying(!state.playing); }
     if (event.key === 'Escape') {
+      const aspectModal = $('modal-aspect');
+      if (aspectModal && !aspectModal.classList.contains('hidden')) {
+        closeAspectModal(false);
+        return;
+      }
       if (state.drawMaskMode) {
         state.drawMaskMode = false;
         renderInspector();
@@ -3631,6 +3702,212 @@ function initSubtitleImport() {
   if (exportBtn) {
     exportBtn.addEventListener('click', () => {
       window.location.href = '/api/subtitles/export?format=srt';
+    });
+  }
+}
+
+// ------------------------------------------------ video settings (aspect ratio)
+
+const ASPECT_RATIO_CARDS = [
+  {
+    id: 'original',
+    label: 'Original',
+    cardW: 64, cardH: 82,
+    icon: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><rect x="7.5" y="7.5" width="9" height="9" rx="1.5"/></svg>`,
+  },
+  {
+    id: '9:16',
+    label: '9:16',
+    width: 1080, height: 1920,
+    cardW: 48, cardH: 84,
+    icon: `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M16.5 5.5c1 1.4 2.4 2.2 4 2.3v3a7.2 7.2 0 0 1-4-1.2v5.9a5.5 5.5 0 1 1-4.8-5.45v3.05a2.5 2.5 0 1 0 1.8 2.4V3h3v2.5z"/></svg>`,
+  },
+  {
+    id: '1:1',
+    label: '1:1',
+    width: 1080, height: 1080,
+    cardW: 68, cardH: 68,
+    icon: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="5"/><circle cx="12" cy="12" r="4"/><circle cx="17.5" cy="6.5" r="1" fill="currentColor"/></svg>`,
+  },
+  {
+    id: '16:9',
+    label: '16:9',
+    width: 1920, height: 1080,
+    cardW: 92, cardH: 52,
+    icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M21.6 7.2a2.7 2.7 0 0 0-1.9-1.9C18 4.8 12 4.8 12 4.8s-6 0-7.7.5A2.7 2.7 0 0 0 2.4 7.2 28.4 28.4 0 0 0 2 12a28.4 28.4 0 0 0 .4 4.8 2.7 2.7 0 0 0 1.9 1.9c1.7.5 7.7.5 7.7.5s6 0 7.7-.5a2.7 2.7 0 0 0 1.9-1.9A28.4 28.4 0 0 0 22 12a28.4 28.4 0 0 0-.4-4.8zM10 15V9l5.2 3-5.2 3z"/></svg>`,
+  },
+  {
+    id: '4:5',
+    label: '4:5',
+    width: 1080, height: 1350,
+    cardW: 58, cardH: 72,
+    icon: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="5"/><circle cx="12" cy="12" r="4"/><circle cx="17.5" cy="6.5" r="1" fill="currentColor"/></svg>`,
+  },
+  {
+    id: '2:3',
+    label: '2:3',
+    width: 1080, height: 1620,
+    cardW: 52, cardH: 78,
+    icon: ``,
+  },
+  {
+    id: '4:3',
+    label: '4:3',
+    width: 1440, height: 1080,
+    cardW: 74, cardH: 56,
+    icon: ``,
+  },
+  {
+    id: '21:9',
+    label: '21:9',
+    width: 2560, height: 1080,
+    cardW: 98, cardH: 44,
+    icon: ``,
+  },
+];
+
+let aspectRestoreState = null;
+let pendingAspectChoice = null;
+
+function resolveAspectDims(cardId) {
+  if (cardId === 'original') {
+    const orig = state.data && state.data.original_resolution;
+    if (orig && orig.width > 0 && orig.height > 0) return { width: orig.width, height: orig.height };
+    if (aspectRestoreState) return { width: aspectRestoreState.width, height: aspectRestoreState.height };
+    const s = (state.data && state.data.timeline && state.data.timeline.settings) || {};
+    return { width: s.width || 1920, height: s.height || 1080 };
+  }
+  const card = ASPECT_RATIO_CARDS.find((c) => c.id === cardId);
+  return card ? { width: card.width, height: card.height } : { width: 1920, height: 1080 };
+}
+
+function renderAspectCards() {
+  const strip = $('aspect-cards');
+  if (!strip) return;
+  const activeId = pendingAspectChoice ? pendingAspectChoice.id : 'original';
+
+  strip.innerHTML = ASPECT_RATIO_CARDS.map((card) => {
+    const dims = resolveAspectDims(card.id);
+    let w = card.cardW;
+    let h = card.cardH;
+    if (card.id === 'original' && dims.width > 0 && dims.height > 0) {
+      const r = dims.width / dims.height;
+      if (r >= 1) {
+        w = Math.min(92, Math.max(58, Math.round(54 * Math.min(r, 1.8))));
+        h = Math.max(46, Math.round(w / r));
+      } else {
+        h = 84;
+        w = Math.max(46, Math.round(h * r));
+      }
+    }
+    return `
+      <button type="button"
+              class="aspect-card${activeId === card.id ? ' active' : ''}"
+              data-aspect-id="${esc(card.id)}"
+              style="width:${w}px;height:${h}px"
+              title="${esc(card.label)} (${dims.width}×${dims.height})">
+        ${card.icon}
+        <span class="aspect-card-label">${esc(card.label)}</span>
+      </button>`;
+  }).join('');
+
+  strip.querySelectorAll('.aspect-card').forEach((btn) => {
+    btn.addEventListener('click', () => previewAspectCard(btn.dataset.aspectId));
+  });
+}
+
+function previewAspectCard(cardId) {
+  const dims = resolveAspectDims(cardId);
+  pendingAspectChoice = { id: cardId, width: dims.width, height: dims.height };
+  if (state.data && state.data.timeline && state.data.timeline.settings) {
+    state.data.timeline.settings.width = dims.width;
+    state.data.timeline.settings.height = dims.height;
+    state.data.timeline.settings.aspect_mode = cardId;
+  }
+  if ($('aspect-preview-dims')) $('aspect-preview-dims').textContent = `${dims.width}×${dims.height}`;
+  $('stage-res').textContent = `${dims.width}×${dims.height}`;
+  if ($('stage-ratio-label')) $('stage-ratio-label').textContent = cardId === 'original' ? 'Original' : cardId;
+  renderAspectCards();
+  fitStage();
+  syncStage(state.playhead, state.playing);
+}
+
+function openAspectModal() {
+  if (!state.data || !state.data.timeline) return;
+  const s = state.data.timeline.settings;
+  aspectRestoreState = {
+    width: s.width,
+    height: s.height,
+    aspect_mode: s.aspect_mode || '',
+  };
+  let initialId = (s.aspect_mode || '').toLowerCase();
+  if (!initialId || !ASPECT_RATIO_CARDS.some((c) => c.id === initialId)) {
+    const label = currentAspectLabel(state.data).toLowerCase();
+    initialId = ASPECT_RATIO_CARDS.some((c) => c.id === label) ? label : '16:9';
+  }
+  const dims = resolveAspectDims(initialId);
+  pendingAspectChoice = { id: initialId, width: dims.width, height: dims.height };
+  if ($('aspect-preview-dims')) $('aspect-preview-dims').textContent = `${s.width}×${s.height}`;
+  renderAspectCards();
+  $('modal-aspect').classList.remove('hidden');
+}
+
+function closeAspectModal(commit) {
+  const modal = $('modal-aspect');
+  if (!modal || modal.classList.contains('hidden')) return;
+
+  if (!commit) {
+    if (aspectRestoreState && state.data && state.data.timeline && state.data.timeline.settings) {
+      Object.assign(state.data.timeline.settings, aspectRestoreState);
+      $('stage-res').textContent = `${aspectRestoreState.width}×${aspectRestoreState.height}`;
+      if ($('stage-ratio-label')) $('stage-ratio-label').textContent = currentAspectLabel(state.data);
+      fitStage();
+      syncStage(state.playhead, state.playing);
+    }
+    aspectRestoreState = null;
+    pendingAspectChoice = null;
+    modal.classList.add('hidden');
+    return;
+  }
+
+  const choice = pendingAspectChoice;
+  const restore = aspectRestoreState;
+  aspectRestoreState = null;
+  pendingAspectChoice = null;
+  modal.classList.add('hidden');
+
+  if (!choice) return;
+  // Restore pre-preview values so applyState sees the true delta for Undo history.
+  if (restore && state.data && state.data.timeline && state.data.timeline.settings) {
+    Object.assign(state.data.timeline.settings, restore);
+  }
+  const settingsPayload = choice.id === 'original'
+    ? { aspect_ratio: 'original' }
+    : { aspect_ratio: choice.id, width: choice.width, height: choice.height };
+  api('/api/settings', {
+    method: 'POST',
+    body: settingsPayload,
+  }).then((snapshot) => {
+    applyState(snapshot);
+    toast(`Canvas ratio set to ${choice.id === 'original' ? 'Original' : choice.id} (${snapshot.timeline.settings.width}×${snapshot.timeline.settings.height})`, 'good');
+  }).catch((error) => {
+    if (restore && state.data && state.data.timeline) {
+      Object.assign(state.data.timeline.settings, restore);
+      render();
+    }
+    toast(error.message, 'bad');
+  });
+}
+
+function initAspectSettings() {
+  if ($('btn-aspect-ratio')) $('btn-aspect-ratio').addEventListener('click', openAspectModal);
+  if ($('stage-res')) $('stage-res').addEventListener('click', openAspectModal);
+  if ($('btn-aspect-cancel')) $('btn-aspect-cancel').addEventListener('click', () => closeAspectModal(false));
+  if ($('btn-aspect-confirm')) $('btn-aspect-confirm').addEventListener('click', () => closeAspectModal(true));
+  const backdrop = $('modal-aspect');
+  if (backdrop) {
+    backdrop.addEventListener('click', (e) => {
+      if (e.target === backdrop) closeAspectModal(false);
     });
   }
 }

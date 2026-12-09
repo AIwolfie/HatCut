@@ -162,3 +162,56 @@ class TestServerWorkspace:
         assert c1.start == pytest.approx(0.0)
         assert c2.start == pytest.approx(1.0)
         assert c3 in a2.clips and c3 not in a1.clips
+
+    def test_aspect_ratio_presets_and_original_resolution(self, tmp_path: Path, tall):
+        from hatcut.core.media import probe
+        from hatcut.render import pipeline
+
+        project = Project.new("aspect_test")
+        ws = Workspace(project, autosave=False, cache_root=tmp_path / "cache")
+        ws.import_media(str(tall))
+
+        # Initial snapshot exposes original_resolution from primary video clip (640x640)
+        snap = ws.snapshot()
+        assert snap["original_resolution"] == {"width": 640, "height": 640}
+        assert any(a["id"] == "9:16" and a["width"] == 1080 and a["height"] == 1920
+                   for a in snap["aspect_presets"])
+        assert any(a["id"] == "4:5" and a["width"] == 1080 and a["height"] == 1350
+                   for a in snap["aspect_presets"])
+
+        # Switch through 9:16, 4:5, 2:3, and back to Original
+        ws.set_timeline_settings({"aspect_ratio": "9:16"})
+        assert (project.timeline.width, project.timeline.height) == (1080, 1920)
+        assert project.timeline.aspect_mode == "9:16"
+
+        ws.set_timeline_settings({"aspect_ratio": "4:5"})
+        assert (project.timeline.width, project.timeline.height) == (1080, 1350)
+
+        out = tmp_path / "out_4x5.mp4"
+        pipeline.render(pipeline.build_job(project.timeline, "match-project", output=out, prefer_hardware=False))
+        assert (probe(out).width, probe(out).height) == (1080, 1350)
+
+        ws.set_timeline_settings({"aspect_ratio": "original"})
+        assert (project.timeline.width, project.timeline.height) == (640, 640)
+        assert project.timeline.aspect_mode == "original"
+
+        # Portrait media (e.g. rotated phone clip) resolves portrait dims cleanly for Original
+        rotated = tmp_path / "rot.mp4"
+        from hatcut import ffmpeg
+        import subprocess
+        subprocess.run([
+            ffmpeg.ffmpeg_path(), "-y", "-display_rotation", "90", "-f", "lavfi", "-i", "color=c=blue:s=320x240:d=0.5",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(rotated),
+        ], check=True, capture_output=True)
+        rot_proj = Project.new("rotated_orig")
+        rot_ws = Workspace(rot_proj, autosave=False, cache_root=tmp_path / "cache2")
+        rot_ws.import_media(str(rotated))
+        rot_ws.set_timeline_settings({"aspect_ratio": "original"})
+        assert (rot_proj.timeline.width, rot_proj.timeline.height) == (240, 320)
+
+        # Display-matrix rotation metadata in media_cache swaps landscape raw WxH to portrait
+        rot2_proj = Project.new("rot_cache_only")
+        rot2_ws = Workspace(rot2_proj, autosave=False, cache_root=tmp_path / "cache3")
+        rot2_proj.media_cache["dummy_rot.mp4"] = {"width": 1920, "height": 1080, "rotation": 90}
+        rot2_ws.set_timeline_settings({"aspect_ratio": "original"})
+        assert (rot2_proj.timeline.width, rot2_proj.timeline.height) == (1080, 1920)
